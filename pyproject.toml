@@ -1,0 +1,25 @@
+[project]
+name = "answer-sheet-grader"
+version = "0.1.0"
+description = "答题卡自动批阅工具 - 本地/局域网单机版 (OpenCV OMR + RapidOCR + 视觉大模型双引擎)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "pydantic>=2.9.0",
+    "opencv-python>=4.10.0",
+    "numpy>=1.26.0",
+    "pillow>=10.4.0",
+    "pymupdf>=1.24.0",
+    "rapidocr-onnxruntime>=1.3.0",
+    "pypinyin>=0.53.0",
+    "openpyxl>=3.1.5",
+    "httpx>=0.27.0",
+    "qrcode[pil]>=8.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]

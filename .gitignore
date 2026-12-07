@@ -1,0 +1,22 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.env
+
+# Runtime local data (databases, student rosters, API keys, uploaded sheets)
+data/
+
+# Frontend dependencies (keep frontend/dist/ tracked so other PCs only need Python)
+frontend/node_modules/
+
+# Local temporary captures / logs / OS files
+mmexport*.jpg
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

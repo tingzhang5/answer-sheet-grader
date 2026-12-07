@@ -1,0 +1,485 @@
+import json
+import sqlite3
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from backend.config import DEFAULT_SETTINGS, SUBMISSIONS_UPLOAD_DIR, UPLOADS_DIR
+from backend.database import db_session
+from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock, NameCandidate, NameRegion
+from backend.services.ai_verifier import (
+    ai_recognize_student,
+    ai_verify_questions,
+    apply_ai_bubble_results,
+)
+from backend.services.image_utils import read_image_bgr, save_image_bgr
+from backend.services.ocr_engine import extract_text_from_crop, match_student_to_roster
+from backend.services.omr_engine import (
+    align_to_template,
+    crop_name_regions,
+    grade_bubbles,
+    render_annotated_sheet,
+)
+
+
+def resolve_upload_path(rel_or_abs: str) -> Path:
+    p = Path(rel_or_abs)
+    if p.is_absolute():
+        return p
+    return UPLOADS_DIR / p
+
+
+def to_upload_rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(UPLOADS_DIR.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def to_upload_url(rel_path: str) -> str:
+    if not rel_path:
+        return ""
+    clean = rel_path.replace("\\", "/").lstrip("/")
+    return f"/files/{clean}"
+
+
+def get_settings_dict(conn: sqlite3.Connection) -> dict[str, str]:
+    settings = dict(DEFAULT_SETTINGS)
+    rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+    for r in rows:
+        settings[str(r["key"])] = str(r["value"])
+    return settings
+
+
+def _parse_exam_components(exam_row: sqlite3.Row) -> tuple[list[BubbleBlock], list[NameRegion], list[AnswerKeyItem]]:
+    blocks = [BubbleBlock(**b) for b in json.loads(exam_row["blocks_json"] or "[]")]
+    name_regions = [NameRegion(**n) for n in json.loads(exam_row["name_regions_json"] or "[]")]
+    answer_key = [AnswerKeyItem(**a) for a in json.loads(exam_row["answer_key_json"] or "[]")]
+    return blocks, name_regions, answer_key
+
+
+def serialize_submission(row: sqlite3.Row, conn: sqlite3.Connection) -> dict[str, Any]:
+    student_name = ""
+    student_no = ""
+    if row["student_id"] is not None:
+        srow = conn.execute("SELECT student_no, name FROM students WHERE id = ?", (row["student_id"],)).fetchone()
+        if srow:
+            student_name = str(srow["name"])
+            student_no = str(srow["student_no"])
+
+    candidates = [NameCandidate(**c).model_dump() for c in json.loads(row["name_candidates_json"] or "[]")]
+    answers = [AnswerResultItem(**a).model_dump() for a in json.loads(row["answers_json"] or "[]")]
+
+    return {
+        "id": int(row["id"]),
+        "session_id": int(row["session_id"]),
+        "student_id": row["student_id"],
+        "student_name": student_name,
+        "student_no": student_no,
+        "student_match_confidence": float(row["student_match_confidence"]),
+        "ocr_raw_text": str(row["ocr_raw_text"] or ""),
+        "name_candidates": candidates,
+        "name_needs_review": bool(row["name_needs_review"]),
+        "raw_image_url": to_upload_url(row["raw_image_path"]),
+        "aligned_image_url": to_upload_url(row["aligned_image_path"]),
+        "annotated_image_url": to_upload_url(row["annotated_image_path"]),
+        "name_crop_url": to_upload_url(row["name_crop_path"]),
+        "alignment_status": str(row["alignment_status"]),
+        "score": float(row["score"]),
+        "max_score": float(row["max_score"]),
+        "correct_count": int(row["correct_count"]),
+        "total_questions": int(row["total_questions"]),
+        "answers": answers,
+        "needs_review_count": int(row["needs_review_count"]),
+        "status": str(row["status"]),
+        "warning_message": str(row["warning_message"] or ""),
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def _summarize_answers(answers: list[AnswerResultItem]) -> tuple[float, float, int, int, int]:
+    score = round(sum(a.earned_score for a in answers), 2)
+    max_score = round(sum(a.max_score for a in answers), 2)
+    correct_count = sum(1 for a in answers if a.is_correct)
+    total_questions = len(answers)
+    bubble_review_count = sum(1 for a in answers if a.needs_review)
+    return score, max_score, correct_count, total_questions, bubble_review_count
+
+
+def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str, Any]:
+    """Run full alignment, OMR grading, OCR/AI name matching, AI verification, and annotation."""
+    with db_session() as conn:
+        sess = conn.execute("SELECT * FROM grading_sessions WHERE id = ?", (session_id,)).fetchone()
+        if not sess:
+            raise ValueError("批阅批次不存在")
+
+        exam = conn.execute("SELECT * FROM exams WHERE id = ?", (sess["exam_id"],)).fetchone()
+        if not exam or not exam["blank_image_path"]:
+            raise ValueError("测验模板缺少空白基准卷图片")
+
+        roster_rows = conn.execute(
+            "SELECT id, student_no, name FROM students WHERE class_id = ? ORDER BY student_no, id",
+            (sess["class_id"],),
+        ).fetchall()
+        roster = [dict(r) for r in roster_rows]
+
+        assigned_rows = conn.execute(
+            "SELECT DISTINCT student_id FROM submissions WHERE session_id = ? AND student_id IS NOT NULL",
+            (session_id,),
+        ).fetchall()
+        assigned_ids = {int(r["student_id"]) for r in assigned_rows}
+
+        settings = get_settings_dict(conn)
+        blocks, name_regions, answer_key = _parse_exam_components(exam)
+
+    uid = uuid.uuid4().hex[:12]
+    sess_dir = SUBMISSIONS_UPLOAD_DIR / f"session_{session_id}"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_abs = sess_dir / f"{uid}_raw.jpg"
+    aligned_abs = sess_dir / f"{uid}_aligned.jpg"
+    annotated_abs = sess_dir / f"{uid}_annotated.jpg"
+    name_crop_abs = sess_dir / f"{uid}_name.jpg"
+
+    save_image_bgr(raw_abs, image_bgr, quality=90)
+
+    template_bgr = read_image_bgr(resolve_upload_path(exam["blank_image_path"]))
+    aligned_bgr, align_ok, align_stats = align_to_template(template_bgr, image_bgr)
+    save_image_bgr(aligned_abs, aligned_bgr, quality=92)
+
+    fill_th = float(settings.get("omr_fill_threshold", "0.22"))
+    low_th = float(settings.get("omr_low_threshold", "0.11"))
+    margin_th = float(settings.get("omr_margin_threshold", "0.09"))
+
+    answers = grade_bubbles(
+        template_bgr=template_bgr,
+        aligned_bgr=aligned_bgr,
+        blocks=blocks,
+        answer_key=answer_key,
+        fill_threshold=fill_th,
+        low_threshold=low_th,
+        margin_threshold=margin_th,
+    )
+
+    warnings: list[str] = []
+    if not align_ok:
+        warnings.append("卷面定位对齐失败（特征点不足），请检查照片是否完整或清晰，并手动复核。")
+
+    # Name / student_no crop and recognition
+    name_crop_bgr = crop_name_regions(aligned_bgr, name_regions)
+    name_crop_rel = ""
+    if name_crop_bgr is not None:
+        save_image_bgr(name_crop_abs, name_crop_bgr, quality=92)
+        name_crop_rel = to_upload_rel(name_crop_abs)
+
+    ai_provider = settings.get("ai_provider", "disabled")
+    ai_enabled = ai_provider in ("gemini", "openai_compatible") and bool(settings.get("ai_api_key", "").strip())
+    effective_ai_mode = sess["ai_mode"] if sess["ai_mode"] in ("smart", "full_cross_check") else settings.get("ai_mode", "smart")
+
+    student_id: int | None = None
+    match_conf = 0.0
+    ocr_raw_text = ""
+    candidates: list[NameCandidate] = []
+    name_needs_review = True
+
+    if name_crop_bgr is not None:
+        if ai_enabled:
+            try:
+                student_id, match_conf, ocr_raw_text, candidates, name_needs_review = ai_recognize_student(
+                    name_crop_bgr, roster, assigned_ids, settings
+                )
+            except Exception as exc:
+                warnings.append(f"AI 姓名识别回退本地 OCR: {exc}")
+                ocr_raw_text = extract_text_from_crop(name_crop_bgr)
+                student_id, match_conf, candidates, name_needs_review = match_student_to_roster(
+                    ocr_raw_text, roster, assigned_ids
+                )
+        else:
+            ocr_raw_text = extract_text_from_crop(name_crop_bgr)
+            student_id, match_conf, candidates, name_needs_review = match_student_to_roster(
+                ocr_raw_text, roster, assigned_ids
+            )
+    else:
+        warnings.append("模板未框选姓名/学号区，请手动选择学生归属。")
+
+    # Vision AI bubble verification
+    if ai_enabled and align_ok and blocks:
+        if effective_ai_mode == "full_cross_check":
+            target_qs = {a.question_no for a in answers}
+        else:
+            target_qs = {a.question_no for a in answers if a.needs_review}
+
+        if target_qs:
+            try:
+                ai_answers = ai_verify_questions(aligned_bgr, blocks, target_qs, settings)
+                if ai_answers:
+                    answers = apply_ai_bubble_results(answers, ai_answers, effective_ai_mode)
+            except Exception as exc:
+                warnings.append(f"AI 涂卡校验失败（已保留本地算法结果）: {exc}")
+
+    score, max_score, correct_count, total_questions, bubble_review_count = _summarize_answers(answers)
+    needs_review_total = bubble_review_count + (1 if name_needs_review else 0) + (0 if align_ok else 1)
+    status = "needs_review" if needs_review_total > 0 else "graded"
+
+    student_label = "未匹配学生"
+    if student_id is not None:
+        matched = next((s for s in roster if int(s["id"]) == student_id), None)
+        if matched:
+            student_label = f"{matched['name']} ({matched['student_no']})" if matched["student_no"] else matched["name"]
+
+    annotated_bgr = render_annotated_sheet(
+        aligned_bgr=aligned_bgr,
+        blocks=blocks,
+        answers=answers,
+        student_label=student_label,
+        score=score,
+        max_score=max_score,
+        correct_count=correct_count,
+        total_questions=total_questions,
+    )
+    save_image_bgr(annotated_abs, annotated_bgr, quality=92)
+
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO submissions (
+                session_id, student_id, student_match_confidence, ocr_raw_text,
+                name_candidates_json, name_needs_review, raw_image_path,
+                aligned_image_path, annotated_image_path, name_crop_path,
+                alignment_status, score, max_score, correct_count,
+                total_questions, answers_json, needs_review_count,
+                status, warning_message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                student_id,
+                match_conf,
+                ocr_raw_text,
+                json.dumps([c.model_dump() for c in candidates], ensure_ascii=False),
+                1 if name_needs_review else 0,
+                to_upload_rel(raw_abs),
+                to_upload_rel(aligned_abs),
+                to_upload_rel(annotated_abs),
+                name_crop_rel,
+                f"ok:{align_stats.get('method', 'sift')}" if align_ok else "failed",
+                score,
+                max_score,
+                correct_count,
+                total_questions,
+                json.dumps([a.model_dump() for a in answers], ensure_ascii=False),
+                needs_review_total,
+                status,
+                " | ".join(warnings),
+            ),
+        )
+        new_id = int(cur.lastrowid)
+        row = conn.execute("SELECT * FROM submissions WHERE id = ?", (new_id,)).fetchone()
+        return serialize_submission(row, conn)
+
+
+def recompute_and_save_submission(
+    submission_id: int,
+    new_student_id: int | None = None,
+    set_student: bool = False,
+    confirm_name: bool = False,
+    answer_overrides: dict[int, str] | None = None,
+    confirm_all_questions: bool = False,
+) -> dict[str, Any]:
+    """Apply teacher overrides (student assignment and/or question answers) and regenerate annotation."""
+    with db_session() as conn:
+        sub = conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
+        if not sub:
+            raise ValueError("提交记录不存在")
+        sess = conn.execute("SELECT * FROM grading_sessions WHERE id = ?", (sub["session_id"],)).fetchone()
+        exam = conn.execute("SELECT * FROM exams WHERE id = ?", (sess["exam_id"],)).fetchone()
+        blocks, _, _ = _parse_exam_components(exam)
+
+        student_id = new_student_id if set_student else sub["student_id"]
+        name_needs_review = bool(sub["name_needs_review"])
+        if set_student or confirm_name:
+            name_needs_review = False
+
+        answers = [AnswerResultItem(**a) for a in json.loads(sub["answers_json"] or "[]")]
+        overrides = answer_overrides or {}
+        updated_answers: list[AnswerResultItem] = []
+
+        for item in answers:
+            item = item.model_copy()
+            if item.question_no in overrides:
+                val = str(overrides[item.question_no] or "").strip().upper()
+                item.selected = val
+                item.status = "manual"
+                item.needs_review = False
+                item.verified_by = "manual"
+                item.is_correct = bool(item.standard_answer and val == item.standard_answer)
+                item.earned_score = item.max_score if item.is_correct else 0.0
+            elif confirm_all_questions and item.needs_review:
+                item.needs_review = False
+                if item.status in ("faint", "ambiguous", "ai_conflict", "multi"):
+                    item.status = "manual"
+                    item.verified_by = "manual"
+                item.is_correct = bool(item.standard_answer and item.selected == item.standard_answer)
+                item.earned_score = item.max_score if item.is_correct else 0.0
+            updated_answers.append(item)
+
+        score, max_score, correct_count, total_questions, bubble_review_count = _summarize_answers(updated_answers)
+        align_failed = str(sub["alignment_status"]).startswith("failed")
+        if confirm_all_questions:
+            align_failed = False
+        needs_review_total = bubble_review_count + (1 if name_needs_review else 0) + (1 if align_failed else 0)
+        status = "needs_review" if needs_review_total > 0 else "graded"
+
+        student_label = "未匹配学生"
+        if student_id is not None:
+            srow = conn.execute("SELECT student_no, name FROM students WHERE id = ?", (student_id,)).fetchone()
+            if srow:
+                student_label = f"{srow['name']} ({srow['student_no']})" if srow["student_no"] else str(srow["name"])
+
+        aligned_bgr = read_image_bgr(resolve_upload_path(sub["aligned_image_path"]))
+        annotated_bgr = render_annotated_sheet(
+            aligned_bgr=aligned_bgr,
+            blocks=blocks,
+            answers=updated_answers,
+            student_label=student_label,
+            score=score,
+            max_score=max_score,
+            correct_count=correct_count,
+            total_questions=total_questions,
+        )
+        save_image_bgr(resolve_upload_path(sub["annotated_image_path"]), annotated_bgr, quality=92)
+
+        conn.execute(
+            """
+            UPDATE submissions
+            SET student_id = ?, name_needs_review = ?, answers_json = ?,
+                score = ?, max_score = ?, correct_count = ?, total_questions = ?,
+                needs_review_count = ?, status = ?,
+                alignment_status = CASE WHEN ? THEN 'ok:manual' ELSE alignment_status END,
+                updated_at = datetime('now', 'localtime')
+            WHERE id = ?
+            """,
+            (
+                student_id,
+                1 if name_needs_review else 0,
+                json.dumps([a.model_dump() for a in updated_answers], ensure_ascii=False),
+                score,
+                max_score,
+                correct_count,
+                total_questions,
+                needs_review_total,
+                status,
+                1 if confirm_all_questions else 0,
+                submission_id,
+            ),
+        )
+        row = conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
+        return serialize_submission(row, conn)
+
+
+def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_check") -> dict[str, Any]:
+    """Run on-demand Vision AI verification on an existing submission."""
+    with db_session() as conn:
+        sub = conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
+        if not sub:
+            raise ValueError("提交记录不存在")
+        sess = conn.execute("SELECT * FROM grading_sessions WHERE id = ?", (sub["session_id"],)).fetchone()
+        exam = conn.execute("SELECT * FROM exams WHERE id = ?", (sess["exam_id"],)).fetchone()
+        settings = get_settings_dict(conn)
+        roster = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, student_no, name FROM students WHERE class_id = ? ORDER BY student_no, id",
+                (sess["class_id"],),
+            ).fetchall()
+        ]
+        assigned_ids = {
+            int(r["student_id"])
+            for r in conn.execute(
+                "SELECT DISTINCT student_id FROM submissions WHERE session_id = ? AND student_id IS NOT NULL AND id != ?",
+                (sub["session_id"], submission_id),
+            ).fetchall()
+        }
+
+    if settings.get("ai_provider", "disabled") == "disabled" or not settings.get("ai_api_key", "").strip():
+        raise ValueError("请先在「系统设置」中配置并启用视觉大模型 API Key")
+
+    blocks, _, _ = _parse_exam_components(exam)
+    aligned_bgr = read_image_bgr(resolve_upload_path(sub["aligned_image_path"]))
+    answers = [AnswerResultItem(**a) for a in json.loads(sub["answers_json"] or "[]")]
+
+    student_id = sub["student_id"]
+    match_conf = float(sub["student_match_confidence"])
+    ocr_raw_text = str(sub["ocr_raw_text"] or "")
+    candidates = [NameCandidate(**c) for c in json.loads(sub["name_candidates_json"] or "[]")]
+    name_needs_review = bool(sub["name_needs_review"])
+
+    if sub["name_crop_path"] and (name_needs_review or student_id is None):
+        name_crop = read_image_bgr(resolve_upload_path(sub["name_crop_path"]))
+        student_id, match_conf, ocr_raw_text, candidates, name_needs_review = ai_recognize_student(
+            name_crop, roster, assigned_ids, settings
+        )
+
+    if mode == "full_cross_check":
+        target_qs = {a.question_no for a in answers}
+    else:
+        target_qs = {a.question_no for a in answers if a.needs_review}
+
+    if target_qs and blocks:
+        ai_answers = ai_verify_questions(aligned_bgr, blocks, target_qs, settings)
+        answers = apply_ai_bubble_results(answers, ai_answers, mode)
+
+    score, max_score, correct_count, total_questions, bubble_review_count = _summarize_answers(answers)
+    align_failed = str(sub["alignment_status"]).startswith("failed")
+    needs_review_total = bubble_review_count + (1 if name_needs_review else 0) + (1 if align_failed else 0)
+    status = "needs_review" if needs_review_total > 0 else "graded"
+
+    student_label = "未匹配学生"
+    if student_id is not None:
+        matched = next((s for s in roster if int(s["id"]) == student_id), None)
+        if matched:
+            student_label = f"{matched['name']} ({matched['student_no']})" if matched["student_no"] else matched["name"]
+
+    annotated_bgr = render_annotated_sheet(
+        aligned_bgr=aligned_bgr,
+        blocks=blocks,
+        answers=answers,
+        student_label=student_label,
+        score=score,
+        max_score=max_score,
+        correct_count=correct_count,
+        total_questions=total_questions,
+    )
+    save_image_bgr(resolve_upload_path(sub["annotated_image_path"]), annotated_bgr, quality=92)
+
+    with db_session() as conn:
+        conn.execute(
+            """
+            UPDATE submissions
+            SET student_id = ?, student_match_confidence = ?, ocr_raw_text = ?,
+                name_candidates_json = ?, name_needs_review = ?, answers_json = ?,
+                score = ?, max_score = ?, correct_count = ?, total_questions = ?,
+                needs_review_count = ?, status = ?, updated_at = datetime('now', 'localtime')
+            WHERE id = ?
+            """,
+            (
+                student_id,
+                match_conf,
+                ocr_raw_text,
+                json.dumps([c.model_dump() for c in candidates], ensure_ascii=False),
+                1 if name_needs_review else 0,
+                json.dumps([a.model_dump() for a in answers], ensure_ascii=False),
+                score,
+                max_score,
+                correct_count,
+                total_questions,
+                needs_review_total,
+                status,
+                submission_id,
+            ),
+        )
+        row = conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
+        return serialize_submission(row, conn)
