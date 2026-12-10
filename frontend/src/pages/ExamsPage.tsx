@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, Check, Copy, FileUp, Plus, Save, Trash2 } from 'lucide-react'
+import { ArrowLeft, Check, Copy, FileUp, Plus, Save, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import { TemplateCanvas } from '../components/TemplateCanvas'
 import type { AnswerKeyItem, BubbleBlock, ExamItem, NameRegion } from '../types'
@@ -18,7 +18,10 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
   // New exam form
   const [newTitle, setNewTitle] = useState('')
   const [newSubject, setNewSubject] = useState('')
+  const [newMode, setNewMode] = useState<'omr' | 'homework_ai'>('omr')
   const [creating, setCreating] = useState(false)
+  const [extractingKey, setExtractingKey] = useState(false)
+  const [hwPasteText, setHwPasteText] = useState('')
 
   // Editor state
   const [title, setTitle] = useState('')
@@ -62,12 +65,92 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
     if (!newTitle.trim()) return
     setCreating(true)
     try {
-      const created = await api.createExam(newTitle.trim(), newSubject.trim())
+      const created = await api.createExam(newTitle.trim(), newSubject.trim(), newMode)
       setNewTitle('')
       setNewSubject('')
       navigate(`/exams/${created.id}`)
     } finally {
       setCreating(false)
+    }
+  }
+
+  const handleExtractAnswerKey = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file || !activeExam) return
+    setExtractingKey(true)
+    setSaveNotice('')
+    try {
+      const res = await api.extractAnswerKey(activeExam.id, file)
+      if (res.questions?.length) {
+        setAnswerKey(res.questions)
+        setSaveNotice(`AI 已从参考答案页提取 ${res.questions.length} 道题，请核对后保存`)
+      } else {
+        setSaveNotice('未在图片中识别到题目，请换清晰照片或手动录入')
+      }
+    } catch (err: any) {
+      setSaveNotice(`提取失败：${err.message}`)
+    } finally {
+      setExtractingKey(false)
+      e.target.value = ''
+    }
+  }
+
+  const parseHomeworkQuickText = () => {
+    const raw = hwPasteText.trim()
+    if (!raw) return
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    const parsed: AnswerKeyItem[] = []
+    if (lines.length === 1 && /^[A-Ha-h\s,，]+$/.test(lines[0])) {
+      const tokens = lines[0].includes(' ') || lines[0].includes(',') || lines[0].includes('，')
+        ? lines[0].toUpperCase().split(/[\s,，]+/).filter(Boolean)
+        : lines[0].toUpperCase().replace(/[^A-H]/g, '').split('')
+      tokens.forEach((ans, idx) => {
+        parsed.push({
+          question_no: idx + 1,
+          question_label: String(idx + 1),
+          question_type: 'choice',
+          answer: ans,
+          score: Number(defaultScore) || 2,
+          rubric: '',
+        })
+      })
+    } else {
+      lines.forEach((line, idx) => {
+        let qNo = idx + 1
+        let qLabel = String(qNo)
+        let qType: 'choice' | 'blank' | 'subjective' = 'choice'
+        let score = Number(defaultScore) || 2
+        let rest = line
+        const prefixMatch = line.match(/^(\d+(?:\([^)]+\))?)[.、:：\s]+(.*)$/)
+        if (prefixMatch) {
+          qLabel = prefixMatch[1]
+          qNo = Number(prefixMatch[1].match(/^\d+/)?.[0]) || idx + 1
+          rest = prefixMatch[2].trim()
+        }
+        const typeMatch = rest.match(/^\[(选择|填空|简答|主观)(?:\s+(\d+(?:\.\d+)?)分?)?\]\s*(.*)$/)
+        if (typeMatch) {
+          if (typeMatch[1] === '填空') qType = 'blank'
+          else if (typeMatch[1] === '简答' || typeMatch[1] === '主观') qType = 'subjective'
+          if (typeMatch[2]) score = Number(typeMatch[2]) || score
+          rest = typeMatch[3].trim()
+        } else if (!/^[A-H*]{1,8}$/i.test(rest)) {
+          qType = rest.length > 18 ? 'subjective' : 'blank'
+          if (qType === 'subjective' && !line.includes('分')) score = 4
+        }
+        const parts = rest.split('|').map((p) => p.trim())
+        parsed.push({
+          question_no: qNo,
+          question_label: qLabel,
+          question_type: qType,
+          answer: qType === 'choice' ? parts[0].toUpperCase() : parts[0],
+          score,
+          rubric: parts[1] || '',
+        })
+      })
+    }
+    if (parsed.length > 0) {
+      setAnswerKey(parsed)
+      setSaveNotice(`已解析导入 ${parsed.length} 道题，请核对后保存`)
     }
   }
 
@@ -196,35 +279,66 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
           </div>
         </div>
 
-        <form onSubmit={handleCreateExam} className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap gap-3 items-end">
-          <div className="flex-1 min-w-[200px]">
-            <label className="block text-xs font-medium text-slate-600 mb-1">测验/作业名称</label>
-            <input
-              type="text"
-              value={newTitle}
-              onChange={(e) => setNewTitle(e.target.value)}
-              placeholder="例如：2026 高二历史第一次小测"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
+        <form onSubmit={handleCreateExam} className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setNewMode('omr')}
+              className={`p-3 rounded-xl border text-left transition ${
+                newMode === 'omr'
+                  ? 'border-emerald-600 bg-emerald-50/70 ring-1 ring-emerald-500'
+                  : 'border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <div className="text-sm font-semibold text-slate-900">涂卡答题卡模式（OMR）</div>
+              <div className="text-xs text-slate-500 mt-0.5">适用于标准红卡/黑白涂卡卷，框选一次后离线毫秒级批量判分</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setNewMode('homework_ai')}
+              className={`p-3 rounded-xl border text-left transition ${
+                newMode === 'homework_ai'
+                  ? 'border-purple-600 bg-purple-50/70 ring-1 ring-purple-500'
+                  : 'border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <div className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-purple-600" />
+                练习册 / 手写试卷 AI 直批（免画框）
+              </div>
+              <div className="text-xs text-slate-500 mt-0.5">支持括号手写字母、涂改划改识别、填空题与材料简答题（需配置 AI Key）</div>
+            </button>
           </div>
-          <div className="w-44">
-            <label className="block text-xs font-medium text-slate-600 mb-1">学科（可选）</label>
-            <input
-              type="text"
-              value={newSubject}
-              onChange={(e) => setNewSubject(e.target.value)}
-              placeholder="历史 / 数学 / 英语"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
+          <div className="flex flex-wrap gap-3 items-end">
+            <div className="flex-1 min-w-[200px]">
+              <label className="block text-xs font-medium text-slate-600 mb-1">测验/作业名称</label>
+              <input
+                type="text"
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder={newMode === 'homework_ai' ? '例如：九年级历史 同步练习P108' : '例如：2026 高二历史第一次小测'}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="w-44">
+              <label className="block text-xs font-medium text-slate-600 mb-1">学科（可选）</label>
+              <input
+                type="text"
+                value={newSubject}
+                onChange={(e) => setNewSubject(e.target.value)}
+                placeholder="历史 / 数学 / 英语"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={creating}
+              className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700"
+            >
+              <Plus className="w-4 h-4" />
+              {newMode === 'homework_ai' ? '新建作业模板' : '新建模板并标定'}
+            </button>
           </div>
-          <button
-            type="submit"
-            disabled={creating}
-            className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700"
-          >
-            <Plus className="w-4 h-4" />
-            新建模板并标定
-          </button>
         </form>
 
         {exams.length === 0 ? (
@@ -239,9 +353,20 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
                 onClick={() => navigate(`/exams/${ex.id}`)}
                 className="bg-white rounded-xl border border-slate-200 hover:border-emerald-400 hover:shadow-md overflow-hidden cursor-pointer transition flex flex-col"
               >
-                <div className="h-40 bg-slate-100 flex items-center justify-center overflow-hidden border-b border-slate-100">
+                <div className="h-40 bg-slate-100 flex items-center justify-center overflow-hidden border-b border-slate-100 relative">
+                  <span
+                    className={`absolute top-2 left-2 px-2 py-0.5 rounded-full text-[11px] font-semibold shadow-xs ${
+                      ex.exam_mode === 'homework_ai'
+                        ? 'bg-purple-600 text-white'
+                        : 'bg-emerald-600 text-white'
+                    }`}
+                  >
+                    {ex.exam_mode === 'homework_ai' ? 'AI 作业直批' : '涂卡 OMR'}
+                  </span>
                   {ex.blank_image_url ? (
                     <img src={ex.blank_image_url} alt={ex.title} className="w-full h-full object-cover object-top" />
+                  ) : ex.exam_mode === 'homework_ai' ? (
+                    <span className="text-xs text-purple-700 font-medium">免画框直批模板（按题号答案判分）</span>
                   ) : (
                     <span className="text-xs text-slate-400">尚未上传空白基准卷</span>
                   )}
@@ -251,7 +376,8 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
                     <div className="font-semibold text-slate-900">{ex.title}</div>
                     <div className="text-xs text-slate-500 mt-1">
                       {ex.subject ? `${ex.subject} · ` : ''}
-                      {ex.blocks.length} 个涂卡区块 · {ex.answer_key.length} 题（满分 {ex.total_score} 分）
+                      {ex.exam_mode === 'homework_ai' ? '全题型直批 · ' : `${ex.blocks.length} 个涂卡区块 · `}
+                      {ex.answer_key.length} 题（满分 {ex.total_score} 分）
                     </div>
                   </div>
                   <button
@@ -315,11 +441,13 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
               {saveNotice}
             </span>
           )}
-          <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer">
-            <FileUp className="w-4 h-4" />
-            {activeExam.blank_image_url ? '更换空白基准卷' : '上传空白基准卷'}
-            <input type="file" accept="image/*,.pdf" onChange={handleUploadBlank} className="hidden" />
-          </label>
+          {activeExam.exam_mode !== 'homework_ai' && (
+            <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer">
+              <FileUp className="w-4 h-4" />
+              {activeExam.blank_image_url ? '更换空白基准卷' : '上传空白基准卷'}
+              <input type="file" accept="image/*,.pdf" onChange={handleUploadBlank} className="hidden" />
+            </label>
+          )}
           <button
             onClick={handleSaveExam}
             disabled={saving}
@@ -331,7 +459,178 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
         </div>
       </div>
 
-      {!activeExam.blank_image_url ? (
+      {activeExam.exam_mode === 'homework_ai' ? (
+        <div className="space-y-5">
+          <div className="bg-purple-50/70 border border-purple-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="font-semibold text-purple-950 text-sm">练习册 / 手写试卷 AI 全题型直批模板（无需框选）</div>
+              <div className="text-xs text-purple-800 mt-0.5">
+                支持识别括号手写选择、涂改划改、填空与材料简答题。若不提前录答案，AI 也可直接结合学生作业上的印刷题干判分（建议录好答案以保证 100% 一致）。
+              </div>
+            </div>
+            <label className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold cursor-pointer shadow-xs">
+              <Sparkles className="w-4 h-4" />
+              {extractingKey ? 'AI 正在提取答案...' : '拍参考答案页 · AI 一键提取'}
+              <input type="file" accept="image/*,.pdf" disabled={extractingKey} onChange={handleExtractAnswerKey} className="hidden" />
+            </label>
+          </div>
+
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="text-sm font-bold text-slate-900">
+                全题型标准答案与采分点（共 {answerKey.length} 题 · 满分 {totalKeyScore} 分）
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextNo = answerKey.length > 0 ? Math.max(...answerKey.map((k) => k.question_no)) + 1 : 1
+                  setAnswerKey((prev) => [
+                    ...prev,
+                    {
+                      question_no: nextNo,
+                      question_label: String(nextNo),
+                      question_type: 'choice',
+                      answer: 'A',
+                      score: Number(defaultScore) || 2,
+                      rubric: '',
+                    },
+                  ])
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                添加一题
+              </button>
+            </div>
+
+            <div className="bg-slate-50 rounded-xl border border-slate-200 p-3 space-y-2">
+              <div className="text-xs text-slate-600">
+                快捷粘贴导入（单选可直接输入如 <code className="px-1 bg-white rounded border">ADADD</code>；或每行一题，支持 <code className="px-1 bg-white rounded border">6(1). [简答 4分] 参考答案 | 采分点</code>）：
+              </div>
+              <div className="flex gap-2">
+                <textarea
+                  rows={2}
+                  value={hwPasteText}
+                  onChange={(e) => setHwPasteText(e.target.value)}
+                  placeholder="例：&#10;1. A&#10;2. D&#10;6(1). [简答 4分] 反对封建专制制度，倡导理性 | 答出两点得满分"
+                  className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs bg-white font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={parseHomeworkQuickText}
+                  className="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium self-end"
+                >
+                  解析填入
+                </button>
+              </div>
+            </div>
+
+            {answerKey.length === 0 ? (
+              <div className="text-center py-10 text-xs text-slate-400">
+                暂无预设题目。你可以点击「添加一题」「解析填入」或直接「拍参考答案页 · AI 一键提取」（也可留空让 AI 自动识题判分）。
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th className="px-3 py-2 w-20">序号</th>
+                      <th className="px-3 py-2 w-24">显示题号</th>
+                      <th className="px-3 py-2 w-28">题型</th>
+                      <th className="px-3 py-2">标准答案 / 参考要点</th>
+                      <th className="px-3 py-2">采分点说明（主观题可选）</th>
+                      <th className="px-3 py-2 w-20">分值</th>
+                      <th className="px-3 py-2 w-14">删</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {answerKey.map((item, idx) => (
+                      <tr key={`${item.question_no}-${idx}`}>
+                        <td className="px-3 py-2 font-mono font-bold">#{item.question_no}</td>
+                        <td className="px-3 py-2">
+                          <input
+                            value={item.question_label ?? String(item.question_no)}
+                            onChange={(e) =>
+                              setAnswerKey((prev) =>
+                                prev.map((k, i) => (i === idx ? { ...k, question_label: e.target.value } : k)),
+                              )
+                            }
+                            className="w-20 rounded border border-slate-300 px-2 py-1"
+                          />
+                        </td>
+                        <td className="px-3 py-2">
+                          <select
+                            value={item.question_type || 'choice'}
+                            onChange={(e) =>
+                              setAnswerKey((prev) =>
+                                prev.map((k, i) =>
+                                  i === idx ? { ...k, question_type: e.target.value as AnswerKeyItem['question_type'] } : k,
+                                ),
+                              )
+                            }
+                            className="rounded border border-slate-300 px-2 py-1 bg-white"
+                          >
+                            <option value="choice">选择题</option>
+                            <option value="blank">填空题</option>
+                            <option value="subjective">材料简答</option>
+                          </select>
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            value={item.answer}
+                            onChange={(e) =>
+                              setAnswerKey((prev) =>
+                                prev.map((k, i) => (i === idx ? { ...k, answer: e.target.value } : k)),
+                              )
+                            }
+                            placeholder={item.question_type === 'choice' ? 'A / AC' : '输入标准答案'}
+                            className="w-full min-w-[140px] rounded border border-slate-300 px-2 py-1"
+                          />
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            value={item.rubric || ''}
+                            onChange={(e) =>
+                              setAnswerKey((prev) =>
+                                prev.map((k, i) => (i === idx ? { ...k, rubric: e.target.value } : k)),
+                              )
+                            }
+                            placeholder="例：每点2分"
+                            className="w-full min-w-[130px] rounded border border-slate-300 px-2 py-1"
+                          />
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            type="number"
+                            step="0.5"
+                            min="0"
+                            value={item.score}
+                            onChange={(e) =>
+                              setAnswerKey((prev) =>
+                                prev.map((k, i) => (i === idx ? { ...k, score: Math.max(0, Number(e.target.value) || 0) } : k)),
+                              )
+                            }
+                            className="w-16 rounded border border-slate-300 px-2 py-1 text-center"
+                          />
+                        </td>
+                        <td className="px-3 py-2">
+                          <button
+                            type="button"
+                            onClick={() => setAnswerKey((prev) => prev.filter((_, i) => i !== idx))}
+                            className="p-1 text-slate-400 hover:text-rose-600"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : !activeExam.blank_image_url ? (
         <div className="bg-white rounded-2xl border-2 border-dashed border-slate-300 p-16 text-center space-y-3">
           <FileUp className="w-12 h-12 mx-auto text-slate-400" />
           <div className="text-base font-semibold text-slate-800">第 1 步：请先上传一张空白试卷 / 答题卡</div>

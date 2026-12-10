@@ -10,6 +10,7 @@ from backend.config import DEFAULT_SETTINGS, SUBMISSIONS_UPLOAD_DIR, UPLOADS_DIR
 from backend.database import db_session
 from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock, NameCandidate, NameRegion
 from backend.services.ai_verifier import (
+    ai_grade_homework_page,
     ai_recognize_student,
     ai_verify_questions,
     apply_ai_bubble_results,
@@ -20,6 +21,7 @@ from backend.services.omr_engine import (
     align_to_template,
     crop_name_regions,
     grade_bubbles,
+    render_annotated_homework,
     render_annotated_sheet,
 )
 
@@ -117,7 +119,10 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
             raise ValueError("批阅批次不存在")
 
         exam = conn.execute("SELECT * FROM exams WHERE id = ?", (sess["exam_id"],)).fetchone()
-        if not exam or not exam["blank_image_path"]:
+        if not exam:
+            raise ValueError("测验模板不存在")
+        exam_mode = str(exam["exam_mode"] or "omr")
+        if exam_mode != "homework_ai" and not exam["blank_image_path"]:
             raise ValueError("测验模板缺少空白基准卷图片")
 
         roster_rows = conn.execute(
@@ -145,6 +150,80 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
     name_crop_abs = sess_dir / f"{uid}_name.jpg"
 
     save_image_bgr(raw_abs, image_bgr, quality=90)
+
+    ai_provider = settings.get("ai_provider", "disabled")
+    ai_enabled = ai_provider in ("gemini", "openai_compatible") and bool(settings.get("ai_api_key", "").strip())
+
+    if exam_mode == "homework_ai":
+        if not ai_enabled:
+            raise ValueError("「练习册 / 手写试卷 AI 直批模式」需先在「系统设置」中配置视觉大模型 API Key")
+        save_image_bgr(aligned_abs, image_bgr, quality=92)
+        answers, student_id, match_conf, ocr_raw_text, candidates, name_needs_review = ai_grade_homework_page(
+            img_bgr=image_bgr,
+            answer_key=answer_key,
+            roster=roster,
+            assigned_student_ids=assigned_ids,
+            settings=settings,
+            subject=str(exam["subject"] or ""),
+        )
+        score, max_score, correct_count, total_questions, bubble_review_count = _summarize_answers(answers)
+        needs_review_total = bubble_review_count + (1 if name_needs_review else 0)
+        status = "needs_review" if needs_review_total > 0 else "graded"
+
+        student_label = "未匹配学生"
+        if student_id is not None:
+            matched = next((s for s in roster if int(s["id"]) == student_id), None)
+            if matched:
+                student_label = f"{matched['name']} ({matched['student_no']})" if matched["student_no"] else matched["name"]
+
+        annotated_bgr = render_annotated_homework(
+            img_bgr=image_bgr,
+            answers=answers,
+            student_label=student_label,
+            score=score,
+            max_score=max_score,
+            correct_count=correct_count,
+            total_questions=total_questions,
+        )
+        save_image_bgr(annotated_abs, annotated_bgr, quality=92)
+
+        with db_session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO submissions (
+                    session_id, student_id, student_match_confidence, ocr_raw_text,
+                    name_candidates_json, name_needs_review, raw_image_path,
+                    aligned_image_path, annotated_image_path, name_crop_path,
+                    alignment_status, score, max_score, correct_count,
+                    total_questions, answers_json, needs_review_count,
+                    status, warning_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    student_id,
+                    match_conf,
+                    ocr_raw_text,
+                    json.dumps([c.model_dump() for c in candidates], ensure_ascii=False),
+                    1 if name_needs_review else 0,
+                    to_upload_rel(raw_abs),
+                    to_upload_rel(aligned_abs),
+                    to_upload_rel(annotated_abs),
+                    "",
+                    "ok:ai_direct",
+                    score,
+                    max_score,
+                    correct_count,
+                    total_questions,
+                    json.dumps([a.model_dump() for a in answers], ensure_ascii=False),
+                    needs_review_total,
+                    status,
+                    "",
+                ),
+            )
+            new_id = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM submissions WHERE id = ?", (new_id,)).fetchone()
+            return serialize_submission(row, conn)
 
     template_bgr = read_image_bgr(resolve_upload_path(exam["blank_image_path"]))
     aligned_bgr, align_ok, align_stats = align_to_template(template_bgr, image_bgr)
@@ -175,8 +254,6 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
         save_image_bgr(name_crop_abs, name_crop_bgr, quality=92)
         name_crop_rel = to_upload_rel(name_crop_abs)
 
-    ai_provider = settings.get("ai_provider", "disabled")
-    ai_enabled = ai_provider in ("gemini", "openai_compatible") and bool(settings.get("ai_api_key", "").strip())
     effective_ai_mode = sess["ai_mode"] if sess["ai_mode"] in ("smart", "full_cross_check") else settings.get("ai_mode", "smart")
 
     student_id: int | None = None
@@ -287,15 +364,18 @@ def recompute_and_save_submission(
     set_student: bool = False,
     confirm_name: bool = False,
     answer_overrides: dict[int, str] | None = None,
+    score_overrides: dict[int, float] | None = None,
+    comment_overrides: dict[int, str] | None = None,
     confirm_all_questions: bool = False,
 ) -> dict[str, Any]:
-    """Apply teacher overrides (student assignment and/or question answers) and regenerate annotation."""
+    """Apply teacher overrides (student assignment, answers, scores, comments) and regenerate annotation."""
     with db_session() as conn:
         sub = conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
         if not sub:
             raise ValueError("提交记录不存在")
         sess = conn.execute("SELECT * FROM grading_sessions WHERE id = ?", (sub["session_id"],)).fetchone()
         exam = conn.execute("SELECT * FROM exams WHERE id = ?", (sess["exam_id"],)).fetchone()
+        exam_mode = str(exam["exam_mode"] or "omr")
         blocks, _, _ = _parse_exam_components(exam)
 
         student_id = new_student_id if set_student else sub["student_id"]
@@ -305,25 +385,57 @@ def recompute_and_save_submission(
 
         answers = [AnswerResultItem(**a) for a in json.loads(sub["answers_json"] or "[]")]
         overrides = answer_overrides or {}
+        sc_overrides = score_overrides or {}
+        cm_overrides = comment_overrides or {}
         updated_answers: list[AnswerResultItem] = []
 
         for item in answers:
             item = item.model_copy()
-            if item.question_no in overrides:
-                val = str(overrides[item.question_no] or "").strip().upper()
-                item.selected = val
+            q_no = item.question_no
+            has_any_override = (q_no in overrides) or (q_no in sc_overrides) or (q_no in cm_overrides)
+            if has_any_override:
+                if q_no in overrides:
+                    if item.question_type == "choice":
+                        val = str(overrides[q_no] or "").strip().upper()
+                    else:
+                        val = str(overrides[q_no] or "").strip()
+                    item.selected = val
+                if q_no in cm_overrides:
+                    item.ai_comment = str(cm_overrides[q_no] or "").strip()
+
+                if item.question_type == "choice":
+                    if item.standard_answer == "*":
+                        item.is_correct = True
+                        item.earned_score = item.max_score
+                    elif item.standard_answer and len(item.standard_answer) > 1:
+                        std_set = set(item.standard_answer)
+                        sel_set = set(item.selected)
+                        item.is_correct = sel_set == std_set
+                        item.earned_score = item.max_score if item.is_correct else (round(item.max_score * 0.5, 2) if (sel_set and sel_set.issubset(std_set)) else 0.0)
+                    else:
+                        item.is_correct = bool(item.standard_answer and item.selected == item.standard_answer)
+                        item.earned_score = item.max_score if item.is_correct else 0.0
+                    if q_no in sc_overrides:
+                        item.earned_score = round(max(0.0, min(item.max_score, float(sc_overrides[q_no]))), 2)
+                        item.is_correct = bool(item.max_score > 0 and item.earned_score >= item.max_score)
+                else:
+                    if q_no in sc_overrides:
+                        item.earned_score = round(max(0.0, min(item.max_score, float(sc_overrides[q_no]))), 2)
+                    elif q_no in overrides and item.standard_answer:
+                        item.earned_score = item.max_score if item.selected == item.standard_answer else 0.0
+                    item.is_correct = bool(item.max_score > 0 and item.earned_score >= item.max_score)
+
                 item.status = "manual"
                 item.needs_review = False
                 item.verified_by = "manual"
-                item.is_correct = bool(item.standard_answer and val == item.standard_answer)
-                item.earned_score = item.max_score if item.is_correct else 0.0
             elif confirm_all_questions and item.needs_review:
                 item.needs_review = False
                 if item.status in ("faint", "ambiguous", "ai_conflict", "multi"):
                     item.status = "manual"
                     item.verified_by = "manual"
-                item.is_correct = bool(item.standard_answer and item.selected == item.standard_answer)
-                item.earned_score = item.max_score if item.is_correct else 0.0
+                if item.question_type == "choice":
+                    item.is_correct = bool(item.standard_answer and item.selected == item.standard_answer)
+                    item.earned_score = item.max_score if item.is_correct else 0.0
             updated_answers.append(item)
 
         score, max_score, correct_count, total_questions, bubble_review_count = _summarize_answers(updated_answers)
@@ -340,16 +452,27 @@ def recompute_and_save_submission(
                 student_label = f"{srow['name']} ({srow['student_no']})" if srow["student_no"] else str(srow["name"])
 
         aligned_bgr = read_image_bgr(resolve_upload_path(sub["aligned_image_path"]))
-        annotated_bgr = render_annotated_sheet(
-            aligned_bgr=aligned_bgr,
-            blocks=blocks,
-            answers=updated_answers,
-            student_label=student_label,
-            score=score,
-            max_score=max_score,
-            correct_count=correct_count,
-            total_questions=total_questions,
-        )
+        if exam_mode == "homework_ai":
+            annotated_bgr = render_annotated_homework(
+                img_bgr=aligned_bgr,
+                answers=updated_answers,
+                student_label=student_label,
+                score=score,
+                max_score=max_score,
+                correct_count=correct_count,
+                total_questions=total_questions,
+            )
+        else:
+            annotated_bgr = render_annotated_sheet(
+                aligned_bgr=aligned_bgr,
+                blocks=blocks,
+                answers=updated_answers,
+                student_label=student_label,
+                score=score,
+                max_score=max_score,
+                correct_count=correct_count,
+                total_questions=total_questions,
+            )
         save_image_bgr(resolve_upload_path(sub["annotated_image_path"]), annotated_bgr, quality=92)
 
         conn.execute(
@@ -407,7 +530,8 @@ def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_chec
     if settings.get("ai_provider", "disabled") == "disabled" or not settings.get("ai_api_key", "").strip():
         raise ValueError("请先在「系统设置」中配置并启用视觉大模型 API Key")
 
-    blocks, _, _ = _parse_exam_components(exam)
+    exam_mode = str(exam["exam_mode"] or "omr")
+    blocks, _, answer_key = _parse_exam_components(exam)
     aligned_bgr = read_image_bgr(resolve_upload_path(sub["aligned_image_path"]))
     answers = [AnswerResultItem(**a) for a in json.loads(sub["answers_json"] or "[]")]
 
@@ -417,20 +541,36 @@ def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_chec
     candidates = [NameCandidate(**c) for c in json.loads(sub["name_candidates_json"] or "[]")]
     name_needs_review = bool(sub["name_needs_review"])
 
-    if sub["name_crop_path"] and (name_needs_review or student_id is None):
-        name_crop = read_image_bgr(resolve_upload_path(sub["name_crop_path"]))
-        student_id, match_conf, ocr_raw_text, candidates, name_needs_review = ai_recognize_student(
-            name_crop, roster, assigned_ids, settings
+    if exam_mode == "homework_ai":
+        answers, new_sid, new_conf, new_ocr, new_cands, new_name_rev = ai_grade_homework_page(
+            img_bgr=aligned_bgr,
+            answer_key=answer_key,
+            roster=roster,
+            assigned_student_ids=assigned_ids,
+            settings=settings,
+            subject=str(exam["subject"] or ""),
         )
-
-    if mode == "full_cross_check":
-        target_qs = {a.question_no for a in answers}
+        if student_id is None and new_sid is not None:
+            student_id = new_sid
+            match_conf = new_conf
+            ocr_raw_text = new_ocr
+            candidates = new_cands
+            name_needs_review = new_name_rev
     else:
-        target_qs = {a.question_no for a in answers if a.needs_review}
+        if sub["name_crop_path"] and (name_needs_review or student_id is None):
+            name_crop = read_image_bgr(resolve_upload_path(sub["name_crop_path"]))
+            student_id, match_conf, ocr_raw_text, candidates, name_needs_review = ai_recognize_student(
+                name_crop, roster, assigned_ids, settings
+            )
 
-    if target_qs and blocks:
-        ai_answers = ai_verify_questions(aligned_bgr, blocks, target_qs, settings)
-        answers = apply_ai_bubble_results(answers, ai_answers, mode)
+        if mode == "full_cross_check":
+            target_qs = {a.question_no for a in answers}
+        else:
+            target_qs = {a.question_no for a in answers if a.needs_review}
+
+        if target_qs and blocks:
+            ai_answers = ai_verify_questions(aligned_bgr, blocks, target_qs, settings)
+            answers = apply_ai_bubble_results(answers, ai_answers, mode)
 
     score, max_score, correct_count, total_questions, bubble_review_count = _summarize_answers(answers)
     align_failed = str(sub["alignment_status"]).startswith("failed")
@@ -443,16 +583,27 @@ def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_chec
         if matched:
             student_label = f"{matched['name']} ({matched['student_no']})" if matched["student_no"] else matched["name"]
 
-    annotated_bgr = render_annotated_sheet(
-        aligned_bgr=aligned_bgr,
-        blocks=blocks,
-        answers=answers,
-        student_label=student_label,
-        score=score,
-        max_score=max_score,
-        correct_count=correct_count,
-        total_questions=total_questions,
-    )
+    if exam_mode == "homework_ai":
+        annotated_bgr = render_annotated_homework(
+            img_bgr=aligned_bgr,
+            answers=answers,
+            student_label=student_label,
+            score=score,
+            max_score=max_score,
+            correct_count=correct_count,
+            total_questions=total_questions,
+        )
+    else:
+        annotated_bgr = render_annotated_sheet(
+            aligned_bgr=aligned_bgr,
+            blocks=blocks,
+            answers=answers,
+            student_label=student_label,
+            score=score,
+            max_score=max_score,
+            correct_count=correct_count,
+            total_questions=total_questions,
+        )
     save_image_bgr(resolve_upload_path(sub["annotated_image_path"]), annotated_bgr, quality=92)
 
     with db_session() as conn:

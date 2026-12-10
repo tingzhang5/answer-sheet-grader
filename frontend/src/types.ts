@@ -38,14 +38,18 @@ export interface NameRegion {
 
 export interface AnswerKeyItem {
   question_no: number;
+  question_label?: string;
+  question_type?: 'choice' | 'blank' | 'subjective';
   answer: string;
   score: number;
+  rubric?: string;
 }
 
 export interface ExamItem {
   id: number;
   title: string;
   subject: string;
+  exam_mode: 'omr' | 'homework_ai';
   blank_image_url: string;
   image_width: number;
   image_height: number;
@@ -73,6 +77,8 @@ export interface SessionItem {
 
 export interface AnswerResultItem {
   question_no: number;
+  question_label?: string;
+  question_type?: 'choice' | 'blank' | 'subjective' | string;
   standard_answer: string;
   max_score: number;
   cv_choice: string;
@@ -84,6 +90,8 @@ export interface AnswerResultItem {
   status: string;
   needs_review: boolean;
   verified_by: string;
+  ai_comment?: string;
+  bbox?: number[];
   option_scores: Record<string, number>;
 }
 
@@ -127,6 +135,7 @@ export interface SessionDetailResponse {
     exam_id: number;
     exam_title: string;
     exam_subject: string;
+    exam_mode?: 'omr' | 'homework_ai';
     total_score: number;
     class_id: number;
     class_name: string;

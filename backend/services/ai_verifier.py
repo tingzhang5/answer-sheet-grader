@@ -8,7 +8,7 @@ import cv2
 import httpx
 import numpy as np
 
-from backend.models import AnswerResultItem, BubbleBlock, NameCandidate
+from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock, NameCandidate
 from backend.services.image_utils import encode_image_jpeg_bytes
 from backend.services.ocr_engine import match_student_to_roster
 from backend.services.omr_engine import crop_labeled_block
@@ -391,3 +391,283 @@ def apply_ai_bubble_results(
         updated.append(item)
 
     return updated
+
+
+def _normalize_bbox(raw_bbox: Any) -> list[float]:
+    """Normalize a [x, y, w, h] bounding box into [0..1] floats, handling 0..1000 scale."""
+    if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
+        return []
+    try:
+        vals = [float(v) for v in raw_bbox]
+    except (TypeError, ValueError):
+        return []
+    if any(v < 0 for v in vals):
+        return []
+    if any(v > 1.0 for v in vals):
+        vals = [v / 1000.0 for v in vals]
+    x, y, w, h = vals
+    x = max(0.0, min(0.98, x))
+    y = max(0.0, min(0.98, y))
+    w = max(0.0, min(1.0 - x, w))
+    h = max(0.0, min(1.0 - y, h))
+    if w < 0.01 or h < 0.008:
+        return []
+    return [round(x, 4), round(y, 4), round(w, 4), round(h, 4)]
+
+
+def ai_extract_answer_key(img_bgr: np.ndarray, settings: dict[str, str]) -> list[dict[str, Any]]:
+    """Use Vision AI to extract structured questions, standard answers, and rubrics from a reference answer page."""
+    prompt = (
+        "你是一位严谨的教研老师。请仔细识别图中的练习册/试卷参考答案页，提取所有题目的题号、题型、标准答案、分值与评分要点。\n"
+        "题型分类规则：\n"
+        "- choice：选择题（答案填大写字母如 A、B 或多选 AC）；\n"
+        "- blank：填空题（答案填标准文字/数字）；\n"
+        "- subjective：材料分析题、简答题、问答题等主观题。\n"
+        "请严格返回 JSON 对象（不要有多余说明）：\n"
+        '{"questions": [{"question_no": 1, "question_label": "1", "question_type": "choice", "answer": "A", "score": 2, "rubric": ""}, '
+        '{"question_no": 6, "question_label": "6(1)", "question_type": "subjective", "answer": "参考答案要点...", "score": 4, "rubric": "答出一点得2分"}]}'
+    )
+    parsed, _ = call_vision_model_json(img_bgr, prompt, settings, timeout_sec=60.0)
+    raw_list = parsed.get("questions")
+    if not isinstance(raw_list, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_list, start=1):
+        if not isinstance(item, dict):
+            continue
+        try:
+            q_no = int(item.get("question_no") or idx)
+        except (TypeError, ValueError):
+            q_no = idx
+        q_type = str(item.get("question_type") or "choice").strip().lower()
+        if q_type not in ("choice", "blank", "subjective"):
+            q_type = "choice"
+        q_label = str(item.get("question_label") or q_no).strip()
+        ans = str(item.get("answer") or "").strip()
+        if q_type == "choice":
+            ans = "".join(ch for ch in ans.upper() if ch in "ABCDEFGH*") or ans.upper()
+        try:
+            sc = max(0.0, float(item.get("score") if item.get("score") is not None else (2.0 if q_type == "choice" else 4.0)))
+        except (TypeError, ValueError):
+            sc = 2.0 if q_type == "choice" else 4.0
+        rubric = str(item.get("rubric") or "").strip()
+        out.append(
+            {
+                "question_no": max(1, q_no),
+                "question_label": q_label,
+                "question_type": q_type,
+                "answer": ans,
+                "score": sc,
+                "rubric": rubric,
+            }
+        )
+    return out
+
+
+def ai_grade_homework_page(
+    img_bgr: np.ndarray,
+    answer_key: list[AnswerKeyItem],
+    roster: list[dict[str, Any]],
+    assigned_student_ids: set[int],
+    settings: dict[str, str],
+    subject: str = "",
+) -> tuple[list[AnswerResultItem], int | None, float, str, list[NameCandidate], bool]:
+    """
+    Directly grade an unstructured workbook/homework photo using Vision AI:
+    - Handles handwritten letters in parentheses, strike-through corrections, fill-in-the-blanks, and subjective answers.
+    - Returns (answers, student_id, match_confidence, ocr_raw_text, candidates, name_needs_review).
+    """
+    roster_lines = [f"{s['student_no'] or '-'} {s['name']}" for s in roster[:120]]
+    roster_text = "\n".join(roster_lines) if roster_lines else "(暂无花名册)"
+
+    if answer_key:
+        key_lines = []
+        for k in sorted(answer_key, key=lambda x: x.question_no):
+            lbl = k.question_label or str(k.question_no)
+            rubric_part = f" | 评分要点: {k.rubric}" if k.rubric else ""
+            ans_part = k.answer if k.answer else "(未设固定文本，请结合印刷题干判分)"
+            key_lines.append(
+                f"- question_no={k.question_no} (题号显示:{lbl}, 题型:{k.question_type}, 满分:{k.score:g}分): 标准答案={ans_part}{rubric_part}"
+            )
+        key_section = "标准答案与评分标准：\n" + "\n".join(key_lines)
+    else:
+        key_section = (
+            "老师未提前预设标准答案：请先识别图中印制的所有题目（选择题/填空题/主观简答题），"
+            "结合题目内容给出标准答案并按选择题2分、填空2分、简答4分逐题判分。"
+        )
+
+    subj_hint = f"学科：{subject}。" if subject else ""
+    prompt = (
+        f"你是一位经验丰富且严谨的阅卷老师助手。{subj_hint}请仔细批阅图中的学生练习册/手写试卷照片。\n\n"
+        f"{key_section}\n\n"
+        f"班级花名册（若图中有手写姓名/学号请匹配）：\n{roster_text}\n\n"
+        "批阅核心要求：\n"
+        "1. 忽略印刷下划线以及学生在题干文字上做的阅读划重点下划线；\n"
+        "2. 精准识别**涂改/划改**（如把原写的 B 划掉再在旁边写 A）：只取最终保留未划掉的答案，并在 comment 说明“检测到划改”；\n"
+        "3. 若手写字迹极度潦草或模棱两可（如 D 与 B 难以辨认），请将 confidence 设为低于 0.75 并设 needs_review 为 true，提醒老师人工复核；\n"
+        "4. 选择题(choice)：student_answer 只填最终大写字母（如 \"A\" 或多选 \"AC\"，未写填 \"\"）；\n"
+        "5. 填空/主观简答题(blank/subjective)：忠实转录学生作答要点，并严格对照标准答案和评分要点按采分点给分（0 到 满分 之间），在 comment 简洁说明得分/扣分原因；\n"
+        "6. 请为每道题尽量给出学生作答区域在全图中的归一化边界框 bbox: [x, y, w, h]（四个 0~1 之间小数，分别表示左上角 x、y 与宽高）。\n\n"
+        "请严格返回 JSON 对象（不要输出额外文字）：\n"
+        "{\n"
+        '  "student_raw_text": "图中手写姓名或学号，未写则空字符串",\n'
+        '  "student_name": "匹配到的花名册姓名或空字符串",\n'
+        '  "student_no": "匹配到的学号或空字符串",\n'
+        '  "student_confidence": 0.9,\n'
+        '  "results": [\n'
+        '    {"question_no": 1, "question_label": "1", "question_type": "choice", "student_answer": "A", "standard_answer": "A", "max_score": 2, "earned_score": 2, "confidence": 0.92, "needs_review": false, "comment": "检测到划改后选A", "bbox": [0.25, 0.14, 0.12, 0.05]}\n'
+        "  ]\n"
+        "}"
+    )
+
+    parsed, _ = call_vision_model_json(img_bgr, prompt, settings, timeout_sec=75.0)
+
+    # 1. Student matching
+    s_raw = str(parsed.get("student_raw_text") or "").strip()
+    s_name = str(parsed.get("student_name") or "").strip()
+    s_no = str(parsed.get("student_no") or "").strip()
+    try:
+        s_conf = float(parsed.get("student_confidence") or 0.0)
+    except (TypeError, ValueError):
+        s_conf = 0.0
+
+    combined_stu = " ".join(p for p in (s_name, s_no, s_raw) if p)
+    if combined_stu:
+        best_id, match_conf, candidates, name_needs_review = match_student_to_roster(
+            combined_stu, roster, assigned_student_ids
+        )
+        if best_id is not None and s_name:
+            matched_stu = next((s for s in roster if int(s["id"]) == best_id), None)
+            if matched_stu and matched_stu["name"] == s_name and s_conf >= 0.75:
+                match_conf = round(max(match_conf, min(0.99, s_conf)), 3)
+                name_needs_review = best_id in assigned_student_ids or match_conf < 0.78
+                if candidates:
+                    candidates[0].confidence = match_conf
+    else:
+        best_id, match_conf, candidates, name_needs_review = None, 0.0, [], True
+
+    # 2. Question results normalization
+    raw_results = parsed.get("results")
+    if not isinstance(raw_results, list):
+        raw_results = []
+
+    ai_by_q: dict[int, dict[str, Any]] = {}
+    for idx, r in enumerate(raw_results, start=1):
+        if not isinstance(r, dict):
+            continue
+        try:
+            q_no = int(r.get("question_no") or idx)
+        except (TypeError, ValueError):
+            q_no = idx
+        ai_by_q[q_no] = r
+
+    key_map = {k.question_no: k for k in answer_key}
+    ordered_q_nos = sorted(set(key_map.keys()) | set(ai_by_q.keys()))
+
+    final_answers: list[AnswerResultItem] = []
+    for q_no in ordered_q_nos:
+        k_item = key_map.get(q_no)
+        ai_item = ai_by_q.get(q_no, {})
+
+        q_type = k_item.question_type if k_item else str(ai_item.get("question_type") or "choice").strip().lower()
+        if q_type not in ("choice", "blank", "subjective"):
+            q_type = "choice"
+        q_label = (k_item.question_label if k_item and k_item.question_label else str(ai_item.get("question_label") or q_no)).strip()
+        std_ans = (k_item.answer if k_item and k_item.answer else str(ai_item.get("standard_answer") or "")).strip()
+        max_q_score = float(k_item.score) if k_item else float(ai_item.get("max_score") or 2.0)
+
+        sel_raw = str(ai_item.get("student_answer") or "").strip()
+        if q_type == "choice":
+            std_ans = std_ans.upper()
+            sel = "".join(ch for ch in sel_raw.upper() if ch in "ABCDEFGH")
+        else:
+            sel = sel_raw
+
+        try:
+            conf = max(0.0, min(1.0, float(ai_item.get("confidence") if ai_item.get("confidence") is not None else 0.85)))
+        except (TypeError, ValueError):
+            conf = 0.85
+
+        ai_comment = str(ai_item.get("comment") or "").strip()
+        bbox = _normalize_bbox(ai_item.get("bbox"))
+        ai_needs_rev = bool(ai_item.get("needs_review"))
+
+        if not ai_item:
+            # Question in answer_key was not returned by AI -> mark blank & review
+            final_answers.append(
+                AnswerResultItem(
+                    question_no=q_no,
+                    question_label=q_label,
+                    question_type=q_type,
+                    standard_answer=std_ans,
+                    max_score=max_q_score,
+                    cv_choice="",
+                    ai_choice="",
+                    selected="",
+                    is_correct=False,
+                    earned_score=0.0,
+                    confidence=0.0,
+                    status="blank",
+                    needs_review=True,
+                    verified_by="ai_homework",
+                    ai_comment="AI 未在图中定位到此题作答，请确认",
+                    bbox=[],
+                )
+            )
+            continue
+
+        if q_type == "choice":
+            if std_ans == "*":
+                is_correct = True
+                earned = max_q_score
+            elif std_ans and len(std_ans) > 1:
+                std_set = set(std_ans)
+                sel_set = set(sel)
+                is_correct = sel_set == std_set
+                earned = max_q_score if is_correct else (round(max_q_score * 0.5, 2) if (sel_set and sel_set.issubset(std_set)) else 0.0)
+            else:
+                is_correct = bool(std_ans and sel == std_ans)
+                earned = max_q_score if is_correct else 0.0
+            needs_rev = ai_needs_rev or conf < 0.76 or sel == ""
+            status = "blank" if sel == "" else ("ambiguous" if needs_rev else "ok")
+        else:
+            try:
+                earned = float(ai_item.get("earned_score") if ai_item.get("earned_score") is not None else 0.0)
+            except (TypeError, ValueError):
+                earned = 0.0
+            earned = round(max(0.0, min(max_q_score, earned)), 2)
+            is_correct = bool(max_q_score > 0 and earned >= max_q_score)
+            needs_rev = ai_needs_rev or conf < 0.72
+            if sel == "":
+                status = "blank"
+                needs_rev = True
+            elif is_correct:
+                status = "ok"
+            elif earned > 0:
+                status = "partial"
+            else:
+                status = "ok"
+
+        final_answers.append(
+            AnswerResultItem(
+                question_no=q_no,
+                question_label=q_label,
+                question_type=q_type,
+                standard_answer=std_ans,
+                max_score=max_q_score,
+                cv_choice="",
+                ai_choice=sel,
+                selected=sel,
+                is_correct=is_correct,
+                earned_score=earned,
+                confidence=round(conf, 3),
+                status=status,
+                needs_review=needs_rev,
+                verified_by="ai_homework",
+                ai_comment=ai_comment,
+                bbox=bbox,
+            )
+        )
+
+    return final_answers, best_id, match_conf, s_raw or combined_stu, candidates, name_needs_review

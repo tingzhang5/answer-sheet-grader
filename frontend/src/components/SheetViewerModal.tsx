@@ -24,6 +24,7 @@ export const SheetViewerModal: React.FC<Props> = ({
   )
   const [busy, setBusy] = useState(false)
   const [editingQ, setEditingQ] = useState<number | null>(null)
+  const [scoreDraft, setScoreDraft] = useState<string>('')
   const [aiMessage, setAiMessage] = useState('')
 
   const handleAssignStudent = async (sid: string) => {
@@ -44,6 +45,17 @@ export const SheetViewerModal: React.FC<Props> = ({
     setBusy(true)
     try {
       const updated = await api.overrideSubmission(submission.id, { answers: { [qNo]: val } })
+      onUpdated(updated)
+      setEditingQ(null)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleOverrideScore = async (qNo: number, sc: number) => {
+    setBusy(true)
+    try {
+      const updated = await api.overrideSubmission(submission.id, { score_overrides: { [qNo]: sc } })
       onUpdated(updated)
       setEditingQ(null)
     } finally {
@@ -186,29 +198,90 @@ export const SheetViewerModal: React.FC<Props> = ({
               <div className="grid grid-cols-2 gap-2">
                 {submission.answers.map((ans) => {
                   const isEditing = editingQ === ans.question_no
+                  const isSubjective = Boolean(ans.question_type && ans.question_type !== 'choice')
                   const opts = Object.keys(ans.option_scores).length > 0 ? Object.keys(ans.option_scores) : ['A', 'B', 'C', 'D']
                   return (
                     <div
                       key={ans.question_no}
-                      className={`rounded-lg border p-2 text-xs transition ${
+                      className={`rounded-lg border p-2 text-xs transition ${isSubjective ? 'col-span-2' : ''} ${
                         ans.needs_review
                           ? 'border-amber-300 bg-amber-50/70'
                           : ans.is_correct
                             ? 'border-emerald-200 bg-emerald-50/60'
-                            : 'border-rose-200 bg-rose-50/60'
+                            : ans.earned_score > 0
+                              ? 'border-amber-200 bg-amber-50/50'
+                              : 'border-rose-200 bg-rose-50/60'
                       }`}
                     >
                       <div
-                        onClick={() => setEditingQ(isEditing ? null : ans.question_no)}
-                        className="flex items-center justify-between cursor-pointer"
+                        onClick={() => {
+                          if (isEditing) {
+                            setEditingQ(null)
+                          } else {
+                            setEditingQ(ans.question_no)
+                            setScoreDraft(String(ans.earned_score))
+                          }
+                        }}
+                        className="flex items-center justify-between cursor-pointer gap-2"
                       >
-                        <span className="font-semibold text-slate-800">Q{ans.question_no}</span>
-                        <span className="font-mono font-bold">
+                        <span className="font-semibold text-slate-800">
+                          Q{ans.question_label || ans.question_no}
+                          {isSubjective && (
+                            <span className="ml-1 text-[10px] font-normal text-slate-500">
+                              ({ans.earned_score}/{ans.max_score}分)
+                            </span>
+                          )}
+                        </span>
+                        <span className="font-mono font-bold truncate max-w-[160px]">
                           {ans.selected || '空'}
-                          <span className="text-slate-400 font-normal ml-1">/ {ans.standard_answer}</span>
+                          {!isSubjective && <span className="text-slate-400 font-normal ml-1">/ {ans.standard_answer}</span>}
                         </span>
                       </div>
-                      {isEditing && (
+                      {ans.ai_comment && (
+                        <div className="text-[11px] text-purple-700 mt-1 leading-snug">{ans.ai_comment}</div>
+                      )}
+                      {isEditing && isSubjective && (
+                        <div className="flex flex-wrap items-center gap-1.5 mt-2 pt-2 border-t border-slate-200/70">
+                          <button
+                            disabled={busy}
+                            onClick={() => handleOverrideScore(ans.question_no, ans.max_score)}
+                            className="px-2 py-0.5 rounded bg-emerald-600 text-white font-semibold"
+                          >
+                            满分 ({ans.max_score})
+                          </button>
+                          <button
+                            disabled={busy}
+                            onClick={() => handleOverrideScore(ans.question_no, Number((ans.max_score * 0.5).toFixed(1)))}
+                            className="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 font-semibold"
+                          >
+                            半分
+                          </button>
+                          <button
+                            disabled={busy}
+                            onClick={() => handleOverrideScore(ans.question_no, 0)}
+                            className="px-2 py-0.5 rounded bg-white border border-slate-300 text-rose-700 font-semibold"
+                          >
+                            0分
+                          </button>
+                          <input
+                            type="number"
+                            step="0.5"
+                            min="0"
+                            max={ans.max_score}
+                            value={scoreDraft}
+                            onChange={(e) => setScoreDraft(e.target.value)}
+                            className="w-14 rounded border border-slate-300 px-1.5 py-0.5 text-center bg-white"
+                          />
+                          <button
+                            disabled={busy}
+                            onClick={() => handleOverrideScore(ans.question_no, Number(scoreDraft) || 0)}
+                            className="px-2 py-0.5 rounded bg-slate-900 text-white font-semibold"
+                          >
+                            保存
+                          </button>
+                        </div>
+                      )}
+                      {isEditing && !isSubjective && (
                         <div className="flex flex-wrap gap-1 mt-2 pt-2 border-t border-slate-200/70">
                           {opts.map((opt) => (
                             <button

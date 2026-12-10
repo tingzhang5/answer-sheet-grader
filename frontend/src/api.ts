@@ -1,4 +1,5 @@
 import type {
+  AnswerKeyItem,
   ClassItem,
   ExamItem,
   SessionAnalytics,
@@ -74,16 +75,24 @@ export const api = {
   // Exams
   listExams: () => request<ExamItem[]>('/api/exams'),
   getExam: (id: number) => request<ExamItem>(`/api/exams/${id}`),
-  createExam: (title: string, subject = '') =>
+  createExam: (title: string, subject = '', exam_mode: 'omr' | 'homework_ai' = 'omr') =>
     request<ExamItem>('/api/exams', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title, subject }),
+      body: JSON.stringify({ title, subject, exam_mode }),
     }),
   uploadBlankSheet: (examId: number, file: File) => {
     const fd = new FormData()
     fd.append('file', file)
     return request<ExamItem>(`/api/exams/${examId}/blank`, { method: 'POST', body: fd })
+  },
+  extractAnswerKey: (examId: number, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<{ questions: AnswerKeyItem[] }>(`/api/exams/${examId}/extract-answer-key`, {
+      method: 'POST',
+      body: fd,
+    })
   },
   updateExam: (id: number, data: Partial<ExamItem>) =>
     request<ExamItem>(`/api/exams/${id}`, {
@@ -125,6 +134,8 @@ export const api = {
       student_id?: number | null
       confirm_name?: boolean
       answers?: Record<number, string>
+      score_overrides?: Record<number, number>
+      comment_overrides?: Record<number, string>
       confirm_all_questions?: boolean
     },
   ) =>

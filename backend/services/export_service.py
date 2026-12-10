@@ -74,15 +74,22 @@ def compute_session_analytics(session_id: int) -> dict[str, Any]:
     # Per-question stats
     q_accum: dict[int, dict[str, Any]] = {}
     for k in sorted(answer_key, key=lambda x: x.question_no):
-        letters = q_option_letters.get(k.question_no, ["A", "B", "C", "D"])
-        counts = {lt: 0 for lt in letters}
-        counts["未涂"] = 0
+        is_choice = k.question_type == "choice"
+        if is_choice:
+            letters = q_option_letters.get(k.question_no, ["A", "B", "C", "D"])
+            counts = {lt: 0 for lt in letters}
+            counts["未涂"] = 0
+        else:
+            counts = {"满分": 0, "部分得分": 0, "0分": 0, "未作答": 0}
         q_accum[k.question_no] = {
             "question_no": k.question_no,
-            "standard_answer": k.answer.upper(),
+            "question_type": k.question_type,
+            "standard_answer": k.answer.upper() if is_choice else k.answer,
             "max_score": float(k.score),
             "answered_count": 0,
             "correct_count": 0,
+            "earned_sum": 0.0,
+            "max_sum": 0.0,
             "option_counts": counts,
         }
 
@@ -90,33 +97,55 @@ def compute_session_analytics(session_id: int) -> dict[str, Any]:
         ans_list = [AnswerResultItem(**a) for a in json.loads(sub["answers_json"] or "[]")]
         for ans in ans_list:
             q_no = ans.question_no
+            is_choice = ans.question_type == "choice"
             if q_no not in q_accum:
-                letters = q_option_letters.get(q_no, ["A", "B", "C", "D"])
-                counts = {lt: 0 for lt in letters}
-                counts["未涂"] = 0
+                if is_choice:
+                    letters = q_option_letters.get(q_no, ["A", "B", "C", "D"])
+                    counts = {lt: 0 for lt in letters}
+                    counts["未涂"] = 0
+                else:
+                    counts = {"满分": 0, "部分得分": 0, "0分": 0, "未作答": 0}
                 q_accum[q_no] = {
                     "question_no": q_no,
+                    "question_type": ans.question_type,
                     "standard_answer": ans.standard_answer,
                     "max_score": float(ans.max_score),
                     "answered_count": 0,
                     "correct_count": 0,
+                    "earned_sum": 0.0,
+                    "max_sum": 0.0,
                     "option_counts": counts,
                 }
             entry = q_accum[q_no]
             entry["answered_count"] += 1
+            entry["earned_sum"] += float(ans.earned_score)
+            entry["max_sum"] += float(ans.max_score)
             if ans.is_correct:
                 entry["correct_count"] += 1
-            sel = ans.selected.strip().upper()
-            if not sel:
-                entry["option_counts"]["未涂"] = entry["option_counts"].get("未涂", 0) + 1
+            if entry["question_type"] == "choice":
+                sel = ans.selected.strip().upper()
+                if not sel:
+                    entry["option_counts"]["未涂"] = entry["option_counts"].get("未涂", 0) + 1
+                else:
+                    entry["option_counts"][sel] = entry["option_counts"].get(sel, 0) + 1
             else:
-                entry["option_counts"][sel] = entry["option_counts"].get(sel, 0) + 1
+                if not ans.selected.strip():
+                    entry["option_counts"]["未作答"] = entry["option_counts"].get("未作答", 0) + 1
+                elif ans.earned_score >= ans.max_score and ans.max_score > 0:
+                    entry["option_counts"]["满分"] = entry["option_counts"].get("满分", 0) + 1
+                elif ans.earned_score > 0:
+                    entry["option_counts"]["部分得分"] = entry["option_counts"].get("部分得分", 0) + 1
+                else:
+                    entry["option_counts"]["0分"] = entry["option_counts"].get("0分", 0) + 1
 
     question_stats = []
     for q_no in sorted(q_accum.keys()):
         entry = q_accum[q_no]
         total_ans = entry["answered_count"]
-        acc = round(entry["correct_count"] / total_ans * 100.0, 1) if total_ans else 0.0
+        if entry["question_type"] == "choice":
+            acc = round(entry["correct_count"] / total_ans * 100.0, 1) if total_ans else 0.0
+        else:
+            acc = round(entry["earned_sum"] / entry["max_sum"] * 100.0, 1) if entry["max_sum"] > 0 else 0.0
         ratios = {
             opt: (round(cnt / total_ans * 100.0, 1) if total_ans else 0.0)
             for opt, cnt in entry["option_counts"].items()
@@ -231,11 +260,15 @@ def export_session_excel(session_id: int) -> tuple[bytes, str]:
             a = ans_map.get(q)
             if not a:
                 row_vals.append("")
-            elif a["is_correct"]:
-                row_vals.append(a["selected"])
+            elif a.get("question_type", "choice") == "choice":
+                if a["is_correct"]:
+                    row_vals.append(a["selected"])
+                else:
+                    sel = a["selected"] or "未涂"
+                    row_vals.append(f"{sel} (正:{a['standard_answer']})")
             else:
-                sel = a["selected"] or "未涂"
-                row_vals.append(f"{sel} (正:{a['standard_answer']})")
+                sel_txt = (a.get("selected") or "未作答")[:24]
+                row_vals.append(f"{float(a.get('earned_score', 0)):g}/{float(a.get('max_score', 0)):g}分 | {sel_txt}")
 
         ws1.append(row_vals)
         r_idx = ws1.max_row
@@ -246,7 +279,7 @@ def export_session_excel(session_id: int) -> tuple[bytes, str]:
             if a:
                 if a["is_correct"]:
                     cell.fill = green_fill
-                elif not a["selected"]:
+                elif float(a.get("earned_score", 0)) > 0 or not a.get("selected"):
                     cell.fill = amber_fill
                 else:
                     cell.fill = red_fill

@@ -21,6 +21,7 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
 export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, onOpenSheet }) => {
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [manualSelectMap, setManualSelectMap] = useState<Record<number, string>>({})
+  const [scoreDraftMap, setScoreDraftMap] = useState<Record<string, string>>({})
   const [focusedTask, setFocusedTask] = useState<{ subId: number; qNo: number } | null>(null)
 
   const nameReviewSubs = useMemo(
@@ -70,6 +71,16 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
     }
   }
 
+  const fixSubjectiveScore = async (subId: number, qNo: number, scoreVal: number) => {
+    setBusyKey(`q-${subId}-${qNo}`)
+    try {
+      const updated = await api.overrideSubmission(subId, { score_overrides: { [qNo]: scoreVal } })
+      onUpdated(updated)
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
   const confirmAllBlanks = async () => {
     const blankSubs = new Set<number>()
     const perSubOverrides: Record<number, Record<number, string>> = {}
@@ -91,12 +102,16 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
     }
   }
 
-  // Keyboard shortcuts A/B/C/D/X for currently focused anomaly card
+  // Keyboard shortcuts A/B/C/D/X for currently focused choice anomaly card
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (!focusedTask) return
       const tag = (e.target as HTMLElement | null)?.tagName
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return
+      const activeItem = bubbleReviewTasks.find(
+        (t) => t.sub.id === focusedTask.subId && t.item.question_no === focusedTask.qNo,
+      )
+      if (activeItem && activeItem.item.question_type && activeItem.item.question_type !== 'choice') return
       const key = e.key.toUpperCase()
       if (['A', 'B', 'C', 'D'].includes(key)) {
         e.preventDefault()
@@ -279,19 +294,32 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
                   </div>
 
                   {/* Signal Details */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                    <div className="flex items-center gap-3">
-                      <span>
-                        算法初判：<strong>{item.cv_choice || '未涂'}</strong>
-                      </span>
-                      {item.ai_choice !== '' && (
-                        <span className="inline-flex items-center gap-1 text-purple-700 font-medium">
-                          <Sparkles className="w-3.5 h-3.5" />
-                          AI 判读：{item.ai_choice === 'MULTI' ? '多涂' : item.ai_choice || '未涂'}
+                  <div className="space-y-1 text-xs text-slate-600">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-3">
+                        <span>
+                          {item.verified_by === 'ai_homework' ? 'AI 识别' : '算法初判'}：
+                          <strong>{item.selected || '未作答'}</strong>
+                        </span>
+                        {item.ai_choice !== '' && item.verified_by !== 'ai_homework' && (
+                          <span className="inline-flex items-center gap-1 text-purple-700 font-medium">
+                            <Sparkles className="w-3.5 h-3.5" />
+                            AI 判读：{item.ai_choice === 'MULTI' ? '多涂' : item.ai_choice || '未涂'}
+                          </span>
+                        )}
+                        <span>标准答案：{item.standard_answer || '-'}</span>
+                      </div>
+                      {item.question_type && item.question_type !== 'choice' && (
+                        <span className="font-semibold text-rose-600">
+                          得分 {item.earned_score} / {item.max_score}
                         </span>
                       )}
-                      <span>标准答案：{item.standard_answer || '-'}</span>
                     </div>
+                    {item.ai_comment && (
+                      <div className="text-[11px] text-purple-700 bg-purple-50 border border-purple-100 rounded px-2 py-1">
+                        {item.ai_comment}
+                      </div>
+                    )}
                   </div>
 
                   {/* Option Fill Bars */}
@@ -315,37 +343,91 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
                   )}
 
                   {/* Quick Decision Buttons */}
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    {options.map((opt) => (
+                  {item.question_type && item.question_type !== 'choice' ? (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1" onClick={(e) => e.stopPropagation()}>
                       <button
-                        key={opt}
+                        type="button"
+                        disabled={busyKey === `q-${sub.id}-${item.question_no}`}
+                        onClick={() => fixSubjectiveScore(sub.id, item.question_no, item.max_score)}
+                        className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
+                      >
+                        满分 ({item.max_score})
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyKey === `q-${sub.id}-${item.question_no}`}
+                        onClick={() => fixSubjectiveScore(sub.id, item.question_no, Number((item.max_score * 0.5).toFixed(1)))}
+                        className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-100 text-amber-900 border border-amber-200 hover:bg-amber-200"
+                      >
+                        半分
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyKey === `q-${sub.id}-${item.question_no}`}
+                        onClick={() => fixSubjectiveScore(sub.id, item.question_no, 0)}
+                        className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                      >
+                        0分
+                      </button>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        max={item.max_score}
+                        value={scoreDraftMap[`${sub.id}-${item.question_no}`] ?? String(item.earned_score)}
+                        onChange={(e) =>
+                          setScoreDraftMap((m) => ({ ...m, [`${sub.id}-${item.question_no}`]: e.target.value }))
+                        }
+                        className="w-16 rounded-lg border border-slate-300 px-2 py-1 text-xs text-center"
+                      />
+                      <button
+                        type="button"
+                        disabled={busyKey === `q-${sub.id}-${item.question_no}`}
+                        onClick={() =>
+                          fixSubjectiveScore(
+                            sub.id,
+                            item.question_no,
+                            Number(scoreDraftMap[`${sub.id}-${item.question_no}`] ?? item.earned_score) || 0,
+                          )
+                        }
+                        className="px-3 py-1 rounded-lg text-xs font-medium bg-slate-900 text-white hover:bg-slate-800"
+                      >
+                        确认分值
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      {options.map((opt) => (
+                        <button
+                          key={opt}
+                          type="button"
+                          disabled={busyKey === `q-${sub.id}-${item.question_no}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            fixQuestion(sub.id, item.question_no, opt)
+                          }}
+                          className={`flex-1 min-w-[44px] py-1.5 rounded-lg text-sm font-semibold border transition ${
+                            item.selected === opt
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-white text-slate-800 border-slate-300 hover:bg-emerald-50 hover:border-emerald-400'
+                          }`}
+                        >
+                          {opt}
+                        </button>
+                      ))}
+                      <button
                         type="button"
                         disabled={busyKey === `q-${sub.id}-${item.question_no}`}
                         onClick={(e) => {
                           e.stopPropagation()
-                          fixQuestion(sub.id, item.question_no, opt)
+                          fixQuestion(sub.id, item.question_no, '')
                         }}
-                        className={`flex-1 min-w-[44px] py-1.5 rounded-lg text-sm font-semibold border transition ${
-                          item.selected === opt
-                            ? 'bg-emerald-600 text-white border-emerald-600'
-                            : 'bg-white text-slate-800 border-slate-300 hover:bg-emerald-50 hover:border-emerald-400'
-                        }`}
+                        className="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-300 bg-slate-50 hover:bg-slate-200 text-slate-700"
                       >
-                        {opt}
+                        标空 (X)
                       </button>
-                    ))}
-                    <button
-                      type="button"
-                      disabled={busyKey === `q-${sub.id}-${item.question_no}`}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        fixQuestion(sub.id, item.question_no, '')
-                      }}
-                      className="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-300 bg-slate-50 hover:bg-slate-200 text-slate-700"
-                    >
-                      标空 (X)
-                    </button>
-                  </div>
+                    </div>
+                  )}
                 </div>
               )
             })}

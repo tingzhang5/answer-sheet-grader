@@ -120,9 +120,16 @@ export const SessionPage: React.FC<Props> = ({ sessionId, navigate }) => {
               返回工作台首页
             </button>
             <h1 className="text-xl font-bold text-slate-900">{detail.session.title}</h1>
-            <div className="text-xs text-slate-500 mt-1">
-              班级：{detail.session.class_name}（{analytics.total_students}人） · 模板：{detail.session.exam_title}（满分{' '}
-              {detail.session.total_score} 分）
+            <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-2">
+              <span>
+                班级：{detail.session.class_name}（{analytics.total_students}人） · 模板：{detail.session.exam_title}（满分{' '}
+                {detail.session.total_score} 分）
+              </span>
+              {detail.session.exam_mode === 'homework_ai' && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-purple-100 text-purple-800">
+                  练习册 / 手写试卷 AI 直批
+                </span>
+              )}
             </div>
           </div>
 
@@ -157,7 +164,7 @@ export const SessionPage: React.FC<Props> = ({ sessionId, navigate }) => {
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 text-sm font-medium disabled:opacity-40"
             >
               <Sparkles className="w-4 h-4" />
-              {aiBusy ? 'AI 校验中...' : '全卷 AI 交叉校验'}
+              {aiBusy ? 'AI 校验中...' : detail.session.exam_mode === 'homework_ai' ? '全部重新 AI 判分' : '全卷 AI 交叉校验'}
             </button>
 
             <a

@@ -24,7 +24,7 @@ from backend.services.image_utils import (
     read_image_bgr,
     resize_max_side,
 )
-from backend.services.omr_engine import crop_question_row
+from backend.services.omr_engine import crop_homework_bbox, crop_question_row
 
 router = APIRouter(tags=["sessions"])
 
@@ -88,8 +88,8 @@ def get_session_detail(session_id: int) -> dict[str, Any]:
     with db_session() as conn:
         sess = conn.execute(
             """
-            SELECT gs.*, e.title AS exam_title, e.subject AS exam_subject, e.total_score,
-                   c.name AS class_name
+            SELECT gs.*, e.title AS exam_title, e.subject AS exam_subject, e.exam_mode AS exam_mode,
+                   e.total_score, c.name AS class_name
             FROM grading_sessions gs
             JOIN exams e ON e.id = gs.exam_id
             JOIN classes c ON c.id = gs.class_id
@@ -276,6 +276,8 @@ def override_submission(submission_id: int, payload: SubmissionOverrideRequest) 
             set_student=set_student,
             confirm_name=payload.confirm_name,
             answer_overrides=payload.answers,
+            score_overrides=payload.score_overrides,
+            comment_overrides=payload.comment_overrides,
             confirm_all_questions=payload.confirm_all_questions,
         )
     except ValueError as exc:
@@ -293,14 +295,27 @@ def reverify_single_submission(submission_id: int, mode: str = Query(default="fu
 @router.get("/submissions/{submission_id}/crop/{question_no}")
 def get_question_crop(submission_id: int, question_no: int) -> Response:
     with db_session() as conn:
-        sub = conn.execute("SELECT session_id, aligned_image_path FROM submissions WHERE id = ?", (submission_id,)).fetchone()
+        sub = conn.execute(
+            "SELECT session_id, aligned_image_path, answers_json FROM submissions WHERE id = ?",
+            (submission_id,),
+        ).fetchone()
         if not sub or not sub["aligned_image_path"]:
             raise HTTPException(status_code=404, detail="找不到对齐后的试卷图片")
         sess = conn.execute("SELECT exam_id FROM grading_sessions WHERE id = ?", (sub["session_id"],)).fetchone()
-        exam = conn.execute("SELECT blocks_json FROM exams WHERE id = ?", (sess["exam_id"],)).fetchone()
+        exam = conn.execute("SELECT blocks_json, exam_mode FROM exams WHERE id = ?", (sess["exam_id"],)).fetchone()
+        exam_mode = str(exam["exam_mode"] or "omr")
         blocks = [BubbleBlock(**b) for b in json.loads(exam["blocks_json"] or "[]")]
+        answers_raw = json.loads(sub["answers_json"] or "[]")
 
     aligned_bgr = read_image_bgr(resolve_upload_path(sub["aligned_image_path"]))
+    if exam_mode == "homework_ai":
+        target = next((a for a in answers_raw if int(a.get("question_no", 0)) == question_no), None)
+        bbox = target.get("bbox") if target else []
+        crop = crop_homework_bbox(aligned_bgr, bbox) if bbox else None
+        if crop is None:
+            crop = resize_max_side(aligned_bgr, max_side=900)
+        return Response(content=encode_image_jpeg_bytes(crop, quality=92), media_type="image/jpeg")
+
     crop = crop_question_row(aligned_bgr, blocks, question_no)
     if crop is None:
         raise HTTPException(status_code=404, detail="未找到该题目的定位框")

@@ -61,18 +61,23 @@ class NameRegion(BaseModel):
 
 class AnswerKeyItem(BaseModel):
     question_no: int = Field(..., ge=1)
-    answer: str = Field(..., min_length=1, max_length=1)
-    score: float = Field(default=2.0, gt=0.0)
+    question_label: str = Field(default="", max_length=50)
+    question_type: Literal["choice", "blank", "subjective"] = "choice"
+    answer: str = Field(default="", max_length=2000)
+    score: float = Field(default=2.0, ge=0.0)
+    rubric: str = Field(default="", max_length=1000)
 
 
 class ExamCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     subject: str = Field(default="", max_length=100)
+    exam_mode: Literal["omr", "homework_ai"] = "omr"
 
 
 class ExamUpdate(BaseModel):
     title: str | None = None
     subject: str | None = None
+    exam_mode: Literal["omr", "homework_ai"] | None = None
     blocks: list[BubbleBlock] | None = None
     name_regions: list[NameRegion] | None = None
     answer_key: list[AnswerKeyItem] | None = None
@@ -82,6 +87,7 @@ class ExamOut(BaseModel):
     id: int
     title: str
     subject: str
+    exam_mode: Literal["omr", "homework_ai"] = "omr"
     blank_image_url: str
     image_width: int
     image_height: int
@@ -116,6 +122,8 @@ class SessionOut(BaseModel):
 
 class AnswerResultItem(BaseModel):
     question_no: int
+    question_label: str = ""
+    question_type: str = "choice"  # choice, blank, subjective
     standard_answer: str
     max_score: float
     cv_choice: str = ""
@@ -124,9 +132,11 @@ class AnswerResultItem(BaseModel):
     is_correct: bool = False
     earned_score: float = 0.0
     confidence: float = 0.0
-    status: str = "ok"  # ok, blank, faint, multi, ambiguous, ai_conflict, manual
+    status: str = "ok"  # ok, blank, faint, multi, ambiguous, ai_conflict, manual, partial
     needs_review: bool = False
-    verified_by: str = "cv"  # cv, ai_arbitrated, dual_agree, manual
+    verified_by: str = "cv"  # cv, ai_arbitrated, dual_agree, manual, ai_homework
+    ai_comment: str = ""
+    bbox: list[float] = Field(default_factory=list)
     option_scores: dict[str, float] = Field(default_factory=dict)
 
 
@@ -167,7 +177,9 @@ class SubmissionOut(BaseModel):
 class SubmissionOverrideRequest(BaseModel):
     student_id: int | None = None
     confirm_name: bool = False
-    answers: dict[int, str] | None = None  # {question_no: "A" | "B" | "" ...}
+    answers: dict[int, str] | None = None  # {question_no: "A" | "B" | "" | text ...}
+    score_overrides: dict[int, float] | None = None
+    comment_overrides: dict[int, str] | None = None
     confirm_all_questions: bool = False
 
 

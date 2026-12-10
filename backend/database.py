@@ -55,6 +55,7 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
                 subject TEXT NOT NULL DEFAULT '',
+                exam_mode TEXT NOT NULL DEFAULT 'omr',
                 blank_image_path TEXT NOT NULL DEFAULT '',
                 image_width INTEGER NOT NULL DEFAULT 0,
                 image_height INTEGER NOT NULL DEFAULT 0,
@@ -112,6 +113,11 @@ def init_db() -> None:
             );
             """
         )
+
+        # Safe migration for existing databases lacking exams.exam_mode
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(exams)").fetchall()}
+        if "exam_mode" not in cols:
+            conn.execute("ALTER TABLE exams ADD COLUMN exam_mode TEXT NOT NULL DEFAULT 'omr'")
 
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(

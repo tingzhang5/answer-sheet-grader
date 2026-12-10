@@ -1430,6 +1430,7 @@ const DB = {
     const obj = {
       title: payload.title || '未命名测验',
       subject: payload.subject || '',
+      exam_mode: payload.exam_mode || 'omr',
       blank_image_url: payload.blank_image_url || '',
       image_width: payload.image_width || 0,
       image_height: payload.image_height || 0,
@@ -3010,6 +3011,154 @@ function renderAnnotatedSheetCanvas(alignedCanvas, blocks, answers, studentLabel
   return canvas;
 }
 
+function cropHomeworkBboxCanvas(rawCanvas, bbox) {
+  if (!Array.isArray(bbox) || bbox.length !== 4) return null;
+  const w = rawCanvas.width;
+  const h = rawCanvas.height;
+  const [bx, by, bw, bh] = bbox;
+  const padX = Math.max(0.08, bw * 0.6);
+  const padY = Math.max(0.035, bh * 0.45);
+  const x1 = Math.max(0, Math.round((bx - padX) * w));
+  const y1 = Math.max(0, Math.round((by - padY) * h));
+  const x2 = Math.min(w, Math.round((bx + bw + padX * 0.5) * w));
+  const y2 = Math.min(h, Math.round((by + bh + padY) * h));
+  const cw = x2 - x1;
+  const ch = y2 - y1;
+  if (cw <= 8 || ch <= 8) return null;
+  const outW = cw < 520 ? 520 : cw;
+  const outH = cw < 520 ? Math.max(1, Math.round(ch * (520 / cw))) : ch;
+  const c = document.createElement('canvas');
+  c.width = outW;
+  c.height = outH;
+  c.getContext('2d').drawImage(rawCanvas, x1, y1, cw, ch, 0, 0, outW, outH);
+  return c;
+}
+
+function renderAnnotatedHomeworkCanvas(rawCanvas, answers, studentLabel, score, maxScore, correctCount, totalQuestions) {
+  const canvas = cloneCanvas(rawCanvas);
+  const w = canvas.width;
+  const h = canvas.height;
+  const ctx = canvas.getContext('2d');
+  const sc = Math.max(0.75, Math.min(1.5, w / 1200));
+  const fontFam = '"PingFang SC", "Microsoft YaHei", sans-serif';
+  const unboxedTags = [];
+
+  for (const item of answers || []) {
+    const lbl = item.question_label || String(item.question_no);
+    let color = '#dc2626';
+    let fillBg = 'rgba(220, 38, 38, 0.08)';
+    let tagText = '';
+    if (item.needs_review) {
+      color = '#d97706';
+      fillBg = 'rgba(217, 119, 6, 0.10)';
+      tagText = `Q${lbl} ? (${item.selected || '待核'})`;
+    } else if (item.is_correct) {
+      color = '#16a34a';
+      fillBg = 'rgba(22, 163, 74, 0.08)';
+      tagText = `Q${lbl} ✓ +${item.earned_score}`;
+    } else if (item.earned_score > 0) {
+      color = '#d97706';
+      fillBg = 'rgba(217, 119, 6, 0.10)';
+      tagText = `Q${lbl} 半对 ${item.earned_score}/${item.max_score}`;
+    } else {
+      tagText = item.question_type === 'choice' && item.standard_answer
+        ? `Q${lbl} ✗ 正:${item.standard_answer}`
+        : `Q${lbl} ✗ ${item.earned_score}/${item.max_score}`;
+    }
+
+    if (Array.isArray(item.bbox) && item.bbox.length === 4) {
+      const [bx, by, bw, bh] = item.bbox;
+      const x1 = Math.max(2, Math.round(bx * w));
+      const y1 = Math.max(2, Math.round(by * h));
+      const x2 = Math.min(w - 2, Math.round((bx + bw) * w));
+      const y2 = Math.min(h - 2, Math.round((by + bh) * h));
+      if (x2 > x1 + 4 && y2 > y1 + 4) {
+        ctx.save();
+        ctx.fillStyle = fillBg;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = Math.max(2, Math.round(2.5 * sc));
+        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+        ctx.font = `700 ${Math.round(16 * sc)}px ${fontFam}`;
+        const tw = Math.ceil(ctx.measureText(tagText).width + 12 * sc);
+        const th = Math.round(24 * sc);
+        const tx = x2 + 6 * sc + tw < w ? x2 + Math.round(6 * sc) : Math.max(4, x1);
+        const ty = x2 + 6 * sc + tw < w ? y1 : Math.max(4, y1 - th - 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.fillRect(tx, ty, Math.min(w - 4 - tx, tw), th);
+        ctx.strokeRect(tx, ty, Math.min(w - 4 - tx, tw), th);
+        ctx.fillStyle = color;
+        ctx.fillText(tagText, tx + Math.round(6 * sc), ty + Math.round(17 * sc));
+        ctx.restore();
+        continue;
+      }
+    }
+    unboxedTags.push({ tagText, color });
+  }
+
+  // Top-right score stamp
+  const cardW = Math.round(290 * sc);
+  const cardH = Math.round(114 * sc);
+  const margin = Math.round(18 * sc);
+  const rx = Math.max(margin, w - margin - cardW);
+  const ry = margin;
+  const rad = Math.round(10 * sc);
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+  ctx.strokeStyle = '#dc2626';
+  ctx.lineWidth = Math.max(2, Math.round(3 * sc));
+  ctx.beginPath();
+  ctx.moveTo(rx + rad, ry);
+  ctx.lineTo(rx + cardW - rad, ry);
+  ctx.quadraticCurveTo(rx + cardW, ry, rx + cardW, ry + rad);
+  ctx.lineTo(rx + cardW, ry + cardH - rad);
+  ctx.quadraticCurveTo(rx + cardW, ry + cardH, rx + cardW - rad, ry + cardH);
+  ctx.lineTo(rx + rad, ry + cardH);
+  ctx.quadraticCurveTo(rx, ry + cardH, rx, ry + cardH - rad);
+  ctx.lineTo(rx, ry + rad);
+  ctx.quadraticCurveTo(rx, ry, rx + rad, ry);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#0f172a';
+  ctx.font = `700 ${Math.round(19 * sc)}px ${fontFam}`;
+  ctx.fillText(studentLabel || '未匹配学生', rx + Math.round(14 * sc), ry + Math.round(29 * sc));
+
+  ctx.fillStyle = '#dc2626';
+  ctx.font = `800 ${Math.round(30 * sc)}px ${fontFam}`;
+  ctx.fillText(`${score} / ${maxScore} 分`, rx + Math.round(14 * sc), ry + Math.round(68 * sc));
+
+  ctx.fillStyle = '#475569';
+  ctx.font = `500 ${Math.round(15 * sc)}px ${fontFam}`;
+  ctx.fillText(`全对 ${correctCount}/${totalQuestions} 题 · AI直批`, rx + Math.round(14 * sc), ry + Math.round(97 * sc));
+
+  if (unboxedTags.length > 0) {
+    const cy = ry + cardH + Math.round(10 * sc);
+    const lineH = Math.round(24 * sc);
+    const boxH = Math.min(h - cy - 12, unboxedTags.length * lineH + Math.round(12 * sc));
+    if (boxH > lineH) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1;
+      ctx.fillRect(rx, cy, cardW, boxH);
+      ctx.strokeRect(rx, cy, cardW, boxH);
+      ctx.font = `700 ${Math.round(15 * sc)}px ${fontFam}`;
+      for (let i = 0; i < unboxedTags.length; i++) {
+        const ty = cy + Math.round(22 * sc) + i * lineH;
+        if (ty > cy + boxH) break;
+        ctx.fillStyle = unboxedTags[i].color;
+        ctx.fillText(unboxedTags[i].tagText, rx + Math.round(10 * sc), ty);
+      }
+    }
+  }
+  ctx.restore();
+
+  return canvas;
+}
+
 
 // ==================== ROSTER FUZZY MATCHING ====================
 function cleanTextForName(text) {
@@ -3407,6 +3556,242 @@ function applyAiBubbleResults(answers, aiAnswers, mode, multiPartialCredit = tru
   });
 }
 
+// ==================== HOMEWORK / WORKBOOK AI DIRECT GRADING ====================
+function normalizeHomeworkBbox(rawBbox) {
+  if (!Array.isArray(rawBbox) || rawBbox.length !== 4) return [];
+  let vals = rawBbox.map((v) => Number(v));
+  if (vals.some((v) => !Number.isFinite(v) || v < 0)) return [];
+  if (vals.some((v) => v > 1.0)) vals = vals.map((v) => v / 1000.0);
+  const x = Math.max(0, Math.min(0.98, vals[0]));
+  const y = Math.max(0, Math.min(0.98, vals[1]));
+  const w = Math.max(0, Math.min(1.0 - x, vals[2]));
+  const h = Math.max(0, Math.min(1.0 - y, vals[3]));
+  if (w < 0.01 || h < 0.008) return [];
+  return [Number(x.toFixed(4)), Number(y.toFixed(4)), Number(w.toFixed(4)), Number(h.toFixed(4))];
+}
+
+function parseHomeworkAnswerText(rawText, defaultScore = 2) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return [];
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const out = [];
+  if (lines.length === 1 && /^[A-Ha-h\s,，]+$/.test(lines[0])) {
+    const tokens = /[\s,，]/.test(lines[0])
+      ? lines[0].toUpperCase().split(/[\s,，]+/).filter(Boolean)
+      : lines[0].toUpperCase().replace(/[^A-H]/g, '').split('');
+    tokens.forEach((ans, idx) => {
+      out.push({ question_no: idx + 1, question_label: String(idx + 1), question_type: 'choice', answer: ans, score: defaultScore, rubric: '' });
+    });
+    return out;
+  }
+  lines.forEach((line, idx) => {
+    let qNo = idx + 1;
+    let qLabel = String(qNo);
+    let qType = 'choice';
+    let score = defaultScore;
+    let rest = line;
+    const prefixMatch = line.match(/^(\d+(?:\([^)]+\))?)[.、:：\s]+(.*)$/);
+    if (prefixMatch) {
+      qLabel = prefixMatch[1];
+      qNo = Number((prefixMatch[1].match(/^\d+/) || [])[0]) || idx + 1;
+      rest = prefixMatch[2].trim();
+    }
+    const typeMatch = rest.match(/^\[(选择|填空|简答|主观)(?:\s+(\d+(?:\.\d+)?)分?)?\]\s*(.*)$/);
+    if (typeMatch) {
+      if (typeMatch[1] === '填空') qType = 'blank';
+      else if (typeMatch[1] === '简答' || typeMatch[1] === '主观') qType = 'subjective';
+      if (typeMatch[2]) score = Number(typeMatch[2]) || score;
+      rest = typeMatch[3].trim();
+    } else if (!/^[A-H*]{1,8}$/i.test(rest)) {
+      qType = rest.length > 18 ? 'subjective' : 'blank';
+      if (qType === 'subjective' && !line.includes('分')) score = 4;
+    }
+    const parts = rest.split('|').map((p) => p.trim());
+    out.push({
+      question_no: qNo,
+      question_label: qLabel,
+      question_type: qType,
+      answer: qType === 'choice' ? parts[0].toUpperCase() : parts[0],
+      score,
+      rubric: parts[1] || '',
+    });
+  });
+  return out;
+}
+
+async function aiExtractAnswerKey(canvas, settings) {
+  const prompt =
+    '你是一位严谨的教研老师。请仔细识别图中的练习册/试卷参考答案页，提取所有题目的题号、题型、标准答案、分值与评分要点。\n' +
+    '题型分类规则：\n' +
+    '- choice：选择题（答案填大写字母如 A、B 或多选 AC）；\n' +
+    '- blank：填空题（答案填标准文字/数字）；\n' +
+    '- subjective：材料分析题、简答题、问答题等主观题。\n' +
+    '请严格返回 JSON 对象（不要有多余说明）：\n' +
+    '{"questions": [{"question_no": 1, "question_label": "1", "question_type": "choice", "answer": "A", "score": 2, "rubric": ""}, ' +
+    '{"question_no": 6, "question_label": "6(1)", "question_type": "subjective", "answer": "参考答案要点...", "score": 4, "rubric": "答出一点得2分"}]}';
+  const { parsed } = await callVisionModelJson(canvas, prompt, settings, 60000);
+  const rawList = Array.isArray(parsed.questions) ? parsed.questions : [];
+  return rawList
+    .filter((item) => item && typeof item === 'object')
+    .map((item, idx) => {
+      const qNo = Math.max(1, Number(item.question_no) || idx + 1);
+      let qType = String(item.question_type || 'choice').trim().toLowerCase();
+      if (!['choice', 'blank', 'subjective'].includes(qType)) qType = 'choice';
+      const qLabel = String(item.question_label || qNo).trim();
+      let ans = String(item.answer || '').trim();
+      if (qType === 'choice') ans = ans.toUpperCase().replace(/[^A-H*]/g, '') || ans.toUpperCase();
+      const sc = Number.isFinite(Number(item.score)) ? Math.max(0, Number(item.score)) : (qType === 'choice' ? 2 : 4);
+      const rubric = String(item.rubric || '').trim();
+      return { question_no: qNo, question_label: qLabel, question_type: qType, answer: ans, score: sc, rubric };
+    });
+}
+
+function normalizeHomeworkAiResponse(parsed, answerKey, roster, assignedIds, multiPartialCredit = true) {
+  const sRaw = String(parsed.student_raw_text || '').trim();
+  const sName = String(parsed.student_name || '').trim();
+  const sNo = String(parsed.student_no || '').trim();
+  const sConf = Number(parsed.student_confidence) || 0;
+  const combinedStu = [sName, sNo, sRaw].filter(Boolean).join(' ');
+
+  let matchedStu = { student_id: null, confidence: 0, candidates: [], needs_review: true };
+  if (combinedStu) {
+    matchedStu = matchStudentToRoster(combinedStu, roster, assignedIds);
+    if (matchedStu.student_id !== null && sName) {
+      const stu = roster.find((r) => r.id === matchedStu.student_id);
+      if (stu && stu.name === sName && sConf >= 0.75) {
+        const finalConf = Number(Math.max(matchedStu.confidence, Math.min(0.99, sConf)).toFixed(3));
+        matchedStu.confidence = finalConf;
+        matchedStu.needs_review = assignedIds.has(matchedStu.student_id) || finalConf < 0.78;
+        if (matchedStu.candidates.length > 0) matchedStu.candidates[0].confidence = finalConf;
+      }
+    }
+  }
+
+  const rawResults = Array.isArray(parsed.results) ? parsed.results : [];
+  const aiByQ = new Map();
+  rawResults.forEach((r, idx) => {
+    if (r && typeof r === 'object') {
+      const qNo = Number(r.question_no) || idx + 1;
+      aiByQ.set(qNo, r);
+    }
+  });
+
+  const keyMap = new Map((answerKey || []).map((k) => [Number(k.question_no), k]));
+  const orderedQNos = [...new Set([...keyMap.keys(), ...aiByQ.keys()])].sort((a, b) => a - b);
+
+  const answers = orderedQNos.map((qNo) => {
+    const kItem = keyMap.get(qNo);
+    const aiItem = aiByQ.get(qNo);
+    let qType = kItem?.question_type || String(aiItem?.question_type || 'choice').trim().toLowerCase();
+    if (!['choice', 'blank', 'subjective'].includes(qType)) qType = 'choice';
+    const qLabel = String((kItem?.question_label || aiItem?.question_label || qNo)).trim();
+    let stdAns = String((kItem?.answer || aiItem?.standard_answer || '')).trim();
+    const maxQScore = kItem ? Number(kItem.score || 0) : Number(aiItem?.max_score ?? 2);
+
+    if (!aiItem) {
+      return {
+        question_no: qNo, question_label: qLabel, question_type: qType,
+        standard_answer: qType === 'choice' ? stdAns.toUpperCase() : stdAns,
+        max_score: maxQScore, cv_choice: '', ai_choice: '', selected: '',
+        is_correct: false, earned_score: 0, confidence: 0, status: 'blank',
+        needs_review: true, verified_by: 'ai_homework',
+        ai_comment: 'AI 未在图中定位到此题作答，请确认', bbox: [], option_scores: {},
+      };
+    }
+
+    let sel = String(aiItem.student_answer || '').trim();
+    if (qType === 'choice') {
+      stdAns = stdAns.toUpperCase();
+      sel = sel.toUpperCase().replace(/[^A-H]/g, '');
+    }
+    const conf = Number(Math.max(0, Math.min(1, Number(aiItem.confidence ?? 0.85) || 0)).toFixed(3));
+    const aiComment = String(aiItem.comment || '').trim();
+    const bbox = normalizeHomeworkBbox(aiItem.bbox);
+    const aiNeedsRev = Boolean(aiItem.needs_review);
+
+    let isCorrect = false;
+    let earned = 0;
+    let needsReview = false;
+    let status = 'ok';
+
+    if (qType === 'choice') {
+      const scored = scoreSelectedAgainstKey(sel, stdAns, maxQScore, 'ok', multiPartialCredit);
+      isCorrect = scored.is_correct;
+      earned = scored.earned_score;
+      needsReview = aiNeedsRev || conf < 0.76 || sel === '';
+      status = sel === '' ? 'blank' : (needsReview ? 'ambiguous' : 'ok');
+    } else {
+      earned = Number(Math.max(0, Math.min(maxQScore, Number(aiItem.earned_score ?? 0) || 0)).toFixed(2));
+      isCorrect = Boolean(maxQScore > 0 && earned >= maxQScore);
+      needsReview = aiNeedsRev || conf < 0.72 || sel === '';
+      status = sel === '' ? 'blank' : (isCorrect ? 'ok' : (earned > 0 ? 'partial' : 'ok'));
+    }
+
+    return {
+      question_no: qNo, question_label: qLabel, question_type: qType,
+      standard_answer: stdAns, max_score: maxQScore, cv_choice: '', ai_choice: sel,
+      selected: sel, is_correct: isCorrect, earned_score: earned, confidence: conf,
+      status, needs_review: needsReview, verified_by: 'ai_homework',
+      ai_comment: aiComment, bbox, option_scores: {},
+    };
+  });
+
+  return {
+    answers,
+    student_id: matchedStu.student_id,
+    match_conf: matchedStu.confidence,
+    ocr_raw_text: sRaw || combinedStu,
+    candidates: matchedStu.candidates,
+    name_needs_review: matchedStu.needs_review,
+  };
+}
+
+async function aiGradeHomeworkPage(studentCanvas, exam, roster, assignedIds, settings) {
+  const rosterLines = (roster || []).slice(0, 120).map((s) => `${s.student_no || '-'} ${s.name}`);
+  const rosterText = rosterLines.length ? rosterLines.join('\n') : '(暂无花名册)';
+  const answerKey = [...(exam.answer_key || [])].sort((a, b) => a.question_no - b.question_no);
+
+  let keySection = '';
+  if (answerKey.length > 0) {
+    const lines = answerKey.map((k) => {
+      const lbl = k.question_label || String(k.question_no);
+      const qType = k.question_type || 'choice';
+      const rubricPart = k.rubric ? ` | 评分要点: ${k.rubric}` : '';
+      const ansPart = k.answer || '(未设固定文本，请结合印刷题干判分)';
+      return `- question_no=${k.question_no} (题号显示:${lbl}, 题型:${qType}, 满分:${k.score}分): 标准答案=${ansPart}${rubricPart}`;
+    });
+    keySection = '标准答案与评分标准：\n' + lines.join('\n');
+  } else {
+    keySection = '老师未提前预设标准答案：请先识别图中印制的所有题目（选择题/填空题/主观简答题），结合题目内容给出标准答案并按选择题2分、填空2分、简答4分逐题判分。';
+  }
+
+  const subjHint = exam.subject ? `学科：${exam.subject}。` : '';
+  const prompt =
+    `你是一位经验丰富且严谨的阅卷老师助手。${subjHint}请仔细批阅图中的学生练习册/手写试卷照片。\n\n` +
+    `${keySection}\n\n` +
+    `班级花名册（若图中有手写姓名/学号请匹配）：\n${rosterText}\n\n` +
+    '批阅核心要求：\n' +
+    '1. 忽略印刷下划线以及学生在题干文字上做的阅读划重点下划线；\n' +
+    '2. 精准识别**涂改/划改**（如把原写的 B 划掉再在旁边写 A）：只取最终保留未划掉的答案，并在 comment 说明“检测到划改”；\n' +
+    '3. 若手写字迹极度潦草或模棱两可（如 D 与 B 难以辨认），请将 confidence 设为低于 0.75 并设 needs_review 为 true，提醒老师人工复核；\n' +
+    '4. 选择题(choice)：student_answer 只填最终大写字母（如 "A" 或多选 "AC"，未写填 ""）；\n' +
+    '5. 填空/主观简答题(blank/subjective)：忠实转录学生作答要点，并严格对照标准答案和评分要点按采分点给分（0 到 满分 之间），在 comment 简洁说明得分/扣分原因；\n' +
+    '6. 请为每道题尽量给出学生作答区域在全图中的归一化边界框 bbox: [x, y, w, h]（四个 0~1 之间小数，分别表示左上角 x、y 与宽高）。\n\n' +
+    '请严格返回 JSON 对象（不要输出额外文字）：\n' +
+    '{\n' +
+    '  "student_raw_text": "图中手写姓名或学号，未写则空字符串",\n' +
+    '  "student_name": "匹配到的花名册姓名或空字符串",\n' +
+    '  "student_no": "匹配到的学号或空字符串",\n' +
+    '  "student_confidence": 0.9,\n' +
+    '  "results": [\n' +
+    '    {"question_no": 1, "question_label": "1", "question_type": "choice", "student_answer": "A", "standard_answer": "A", "max_score": 2, "earned_score": 2, "confidence": 0.92, "needs_review": false, "comment": "检测到划改后选A", "bbox": [0.25, 0.14, 0.12, 0.05]}\n' +
+    '  ]\n' +
+    '}';
+
+  const { parsed } = await callVisionModelJson(studentCanvas, prompt, settings, 75000);
+  return normalizeHomeworkAiResponse(parsed, answerKey, roster, assignedIds, settings.multi_partial_credit !== false);
+}
+
 // ==================== GRADING PIPELINE ORCHESTRATOR ====================
 function summarizeSubmissionAnswers(answers) {
   const score = Number(answers.reduce((s, a) => s + Number(a.earned_score || 0), 0).toFixed(2));
@@ -3418,9 +3803,71 @@ function summarizeSubmissionAnswers(answers) {
 }
 
 async function processSingleSheetCanvas(session, exam, roster, existingSubmissions, studentCanvas, settings) {
+  const aiEnabled =
+    (settings.ai_provider === 'gemini' || settings.ai_provider === 'openai_compatible') &&
+    Boolean((settings.ai_api_key || '').trim());
+  const assignedIds = new Set(existingSubmissions.filter((s) => s.student_id !== null).map((s) => s.student_id));
+  const rawDataUrl = canvasToDataUrl(studentCanvas, 0.90);
+
+  if (exam.exam_mode === 'homework_ai') {
+    if (!aiEnabled) {
+      throw new Error('「练习册 / 手写试卷 AI 直批模式」需先在「系统设置」中配置视觉大模型 API Key');
+    }
+    const hw = await aiGradeHomeworkPage(studentCanvas, exam, roster, assignedIds, settings);
+    const stu = roster.find((r) => r.id === hw.student_id);
+    const stuLabel = stu ? `${stu.student_no ? stu.student_no + ' ' : ''}${stu.name}` : '未匹配学生';
+    const sum = summarizeSubmissionAnswers(hw.answers);
+    const needsReviewCount = sum.bubble_review_count + (hw.name_needs_review ? 1 : 0);
+    const subStatus = needsReviewCount > 0 ? 'needs_review' : 'graded';
+    const annotatedCanvas = renderAnnotatedHomeworkCanvas(
+      studentCanvas,
+      hw.answers,
+      stuLabel,
+      sum.score,
+      sum.max_score,
+      sum.correct_count,
+      sum.total_questions,
+    );
+    const qCrops = {};
+    for (const a of hw.answers) {
+      if (a.needs_review && Array.isArray(a.bbox) && a.bbox.length === 4) {
+        const qc = cropHomeworkBboxCanvas(studentCanvas, a.bbox);
+        if (qc) qCrops[a.question_no] = canvasToDataUrl(qc, 0.85);
+      }
+    }
+    const now = DB.nowIso();
+    const subObj = {
+      session_id: session.id,
+      student_id: hw.student_id,
+      student_name: stu ? stu.name : '',
+      student_no: stu ? stu.student_no : '',
+      student_match_confidence: hw.match_conf,
+      ocr_raw_text: hw.ocr_raw_text,
+      name_candidates: hw.candidates,
+      name_needs_review: hw.name_needs_review,
+      raw_image_url: rawDataUrl,
+      aligned_image_url: rawDataUrl,
+      annotated_image_url: canvasToDataUrl(annotatedCanvas, 0.90),
+      name_crop_url: '',
+      question_crops: qCrops,
+      alignment_status: 'ai_direct',
+      score: sum.score,
+      max_score: sum.max_score,
+      correct_count: sum.correct_count,
+      total_questions: sum.total_questions,
+      answers: hw.answers,
+      needs_review_count: needsReviewCount,
+      status: subStatus,
+      warning_message: '',
+      created_at: now,
+      updated_at: now,
+    };
+    const id = await DB.add('submissions', subObj);
+    return { ...subObj, id };
+  }
+
   if (!exam.blank_image_url) throw new Error('测验模板缺少空白基准卷图片');
   const templateCanvas = await dataUrlToCanvas(exam.blank_image_url);
-  const rawDataUrl = canvasToDataUrl(studentCanvas, 0.90);
 
   const { alignedCanvas, alignOk, stats } = await alignToTemplate(templateCanvas, studentCanvas, {
     has_fiducials: exam.has_fiducials,
@@ -3444,15 +3891,10 @@ async function processSingleSheetCanvas(session, exam, roster, existingSubmissio
   const nameCropCanvas = cropNameRegionsCanvas(alignedCanvas, exam.name_regions || []);
   const nameCropUrl = nameCropCanvas ? canvasToDataUrl(nameCropCanvas, 0.90) : '';
 
-  const aiEnabled =
-    (settings.ai_provider === 'gemini' || settings.ai_provider === 'openai_compatible') &&
-    Boolean((settings.ai_api_key || '').trim());
   const effectiveAiMode =
     session.ai_mode === 'smart' || session.ai_mode === 'full_cross_check'
       ? session.ai_mode
       : settings.ai_mode || 'smart';
-
-  const assignedIds = new Set(existingSubmissions.filter((s) => s.student_id !== null).map((s) => s.student_id));
 
   let studentId = null;
   let matchConf = 0;
@@ -3639,18 +4081,38 @@ async function updateSubmissionOverride(sub, exam, roster, patch, multiPartialCr
   }
 
   let answers = sub.answers.map((a) => ({ ...a }));
-  if (patch.answers) {
-    for (const a of answers) {
-      if (a.question_no in patch.answers) {
-        const val = String(patch.answers[a.question_no] || '').trim().toUpperCase();
-        a.selected = val;
-        a.status = val === '' ? 'blank' : 'ok';
-        a.needs_review = false;
-        a.verified_by = 'human';
-        const scored = scoreSelectedAgainstKey(val, a.standard_answer, a.max_score, a.status, multiPartialCredit);
+  const ansOverrides = patch.answers || {};
+  const scOverrides = patch.score_overrides || {};
+  const cmOverrides = patch.comment_overrides || {};
+  for (const a of answers) {
+    const qNo = a.question_no;
+    if ((qNo in ansOverrides) || (qNo in scOverrides) || (qNo in cmOverrides)) {
+      if (qNo in ansOverrides) {
+        a.selected = a.question_type && a.question_type !== 'choice'
+          ? String(ansOverrides[qNo] || '').trim()
+          : String(ansOverrides[qNo] || '').trim().toUpperCase();
+      }
+      if (qNo in cmOverrides) a.ai_comment = String(cmOverrides[qNo] || '').trim();
+      if (!a.question_type || a.question_type === 'choice') {
+        const scored = scoreSelectedAgainstKey(a.selected, a.standard_answer, a.max_score, 'ok', multiPartialCredit);
         a.is_correct = scored.is_correct;
         a.earned_score = scored.earned_score;
+        if (qNo in scOverrides) {
+          a.earned_score = Number(Math.max(0, Math.min(a.max_score, Number(scOverrides[qNo]) || 0)).toFixed(2));
+          a.is_correct = Boolean(a.max_score > 0 && a.earned_score >= a.max_score);
+        }
+        a.status = a.selected === '' ? 'blank' : 'ok';
+      } else {
+        if (qNo in scOverrides) {
+          a.earned_score = Number(Math.max(0, Math.min(a.max_score, Number(scOverrides[qNo]) || 0)).toFixed(2));
+        } else if ((qNo in ansOverrides) && a.standard_answer) {
+          a.earned_score = a.selected === a.standard_answer ? a.max_score : 0;
+        }
+        a.is_correct = Boolean(a.max_score > 0 && a.earned_score >= a.max_score);
+        a.status = a.selected === '' ? 'blank' : (a.is_correct ? 'ok' : (a.earned_score > 0 ? 'partial' : 'ok'));
       }
+      a.needs_review = false;
+      a.verified_by = 'human';
     }
   }
 
@@ -3658,16 +4120,9 @@ async function updateSubmissionOverride(sub, exam, roster, patch, multiPartialCr
   const needsReviewCount = sum.bubble_review_count + (nameNeedsReview ? 1 : 0);
   const alignedCanvas = await dataUrlToCanvas(sub.aligned_image_url || sub.raw_image_url);
   const stuLabel = studentName ? `${studentNo ? studentNo + ' ' : ''}${studentName}` : '未匹配学生';
-  const annotatedCanvas = renderAnnotatedSheetCanvas(
-    alignedCanvas,
-    exam.blocks || [],
-    answers,
-    stuLabel,
-    sum.score,
-    sum.max_score,
-    sum.correct_count,
-    sum.total_questions,
-  );
+  const annotatedCanvas = exam.exam_mode === 'homework_ai'
+    ? renderAnnotatedHomeworkCanvas(alignedCanvas, answers, stuLabel, sum.score, sum.max_score, sum.correct_count, sum.total_questions)
+    : renderAnnotatedSheetCanvas(alignedCanvas, exam.blocks || [], answers, stuLabel, sum.score, sum.max_score, sum.correct_count, sum.total_questions);
 
   const updated = {
     ...sub,
@@ -3691,6 +4146,45 @@ async function updateSubmissionOverride(sub, exam, roster, patch, multiPartialCr
 
 async function reverifySubmissionWithAi(sub, exam, roster, settings, mode = 'full_cross_check') {
   const alignedCanvas = await dataUrlToCanvas(sub.aligned_image_url || sub.raw_image_url);
+  if (exam.exam_mode === 'homework_ai') {
+    const hw = await aiGradeHomeworkPage(alignedCanvas, exam, roster, new Set(), settings);
+    const sid = sub.student_id ?? hw.student_id;
+    const stu = roster.find((r) => r.id === sid);
+    const stuLabel = stu ? `${stu.student_no ? stu.student_no + ' ' : ''}${stu.name}` : '未匹配学生';
+    const sum = summarizeSubmissionAnswers(hw.answers);
+    const nameNeedsRev = sub.student_id !== null ? sub.name_needs_review : hw.name_needs_review;
+    const needsReviewCount = sum.bubble_review_count + (nameNeedsRev ? 1 : 0);
+    const annotatedCanvas = renderAnnotatedHomeworkCanvas(
+      alignedCanvas, hw.answers, stuLabel, sum.score, sum.max_score, sum.correct_count, sum.total_questions,
+    );
+    const qCrops = {};
+    for (const a of hw.answers) {
+      if (a.needs_review && Array.isArray(a.bbox) && a.bbox.length === 4) {
+        const qc = cropHomeworkBboxCanvas(alignedCanvas, a.bbox);
+        if (qc) qCrops[a.question_no] = canvasToDataUrl(qc, 0.85);
+      }
+    }
+    const updated = {
+      ...sub,
+      student_id: sid,
+      student_name: stu ? stu.name : sub.student_name,
+      student_no: stu ? stu.student_no : sub.student_no,
+      name_needs_review: nameNeedsRev,
+      answers: hw.answers,
+      annotated_image_url: canvasToDataUrl(annotatedCanvas, 0.90),
+      question_crops: qCrops,
+      score: sum.score,
+      max_score: sum.max_score,
+      correct_count: sum.correct_count,
+      total_questions: sum.total_questions,
+      needs_review_count: needsReviewCount,
+      status: needsReviewCount > 0 ? 'needs_review' : 'graded',
+      updated_at: DB.nowIso(),
+    };
+    await DB.put('submissions', updated);
+    return updated;
+  }
+
   const targetQs = new Set(
     mode === 'full_cross_check'
       ? sub.answers.map((a) => a.question_no)
@@ -3786,15 +4280,20 @@ function computeSessionAnalytics(session, exam, roster, submissions) {
 
   const qAccum = new Map();
   for (const k of answerKey) {
-    const letters = qOptionLetters[k.question_no] || ['A', 'B', 'C', 'D'];
-    const counts = Object.fromEntries(letters.map((lt) => [lt, 0]));
-    counts['未涂'] = 0;
+    const qType = k.question_type || 'choice';
+    const isChoice = qType === 'choice';
+    const counts = isChoice
+      ? Object.fromEntries([...(qOptionLetters[k.question_no] || ['A', 'B', 'C', 'D']), '未涂'].map((lt) => [lt, 0]))
+      : { '满分': 0, '部分得分': 0, '0分': 0, '未作答': 0 };
     qAccum.set(k.question_no, {
       question_no: k.question_no,
-      standard_answer: String(k.answer || '').toUpperCase(),
+      question_type: qType,
+      standard_answer: isChoice ? String(k.answer || '').toUpperCase() : String(k.answer || ''),
       max_score: Number(k.score || 0),
       answered_count: 0,
       correct_count: 0,
+      earned_sum: 0,
+      max_sum: 0,
       option_counts: counts,
     });
   }
@@ -3802,25 +4301,39 @@ function computeSessionAnalytics(session, exam, roster, submissions) {
   for (const sub of submissions) {
     for (const ans of sub.answers || []) {
       const qNo = ans.question_no;
+      const qType = ans.question_type || 'choice';
       if (!qAccum.has(qNo)) {
-        const letters = qOptionLetters[qNo] || ['A', 'B', 'C', 'D'];
-        const counts = Object.fromEntries(letters.map((lt) => [lt, 0]));
-        counts['未涂'] = 0;
+        const counts = qType === 'choice'
+          ? Object.fromEntries([...(qOptionLetters[qNo] || ['A', 'B', 'C', 'D']), '未涂'].map((lt) => [lt, 0]))
+          : { '满分': 0, '部分得分': 0, '0分': 0, '未作答': 0 };
         qAccum.set(qNo, {
           question_no: qNo,
-          standard_answer: String(ans.standard_answer || '').toUpperCase(),
+          question_type: qType,
+          standard_answer: qType === 'choice' ? String(ans.standard_answer || '').toUpperCase() : String(ans.standard_answer || ''),
           max_score: Number(ans.max_score || 0),
           answered_count: 0,
           correct_count: 0,
+          earned_sum: 0,
+          max_sum: 0,
           option_counts: counts,
         });
       }
       const entry = qAccum.get(qNo);
       entry.answered_count++;
+      entry.earned_sum += Number(ans.earned_score || 0);
+      entry.max_sum += Number(ans.max_score || 0);
       if (ans.is_correct) entry.correct_count++;
-      const sel = String(ans.selected || '').trim().toUpperCase();
-      if (!sel) entry.option_counts['未涂'] = (entry.option_counts['未涂'] || 0) + 1;
-      else entry.option_counts[sel] = (entry.option_counts[sel] || 0) + 1;
+      if (entry.question_type === 'choice') {
+        const sel = String(ans.selected || '').trim().toUpperCase();
+        if (!sel) entry.option_counts['未涂'] = (entry.option_counts['未涂'] || 0) + 1;
+        else entry.option_counts[sel] = (entry.option_counts[sel] || 0) + 1;
+      } else {
+        const sel = String(ans.selected || '').trim();
+        if (!sel) entry.option_counts['未作答'] = (entry.option_counts['未作答'] || 0) + 1;
+        else if (ans.earned_score >= ans.max_score && ans.max_score > 0) entry.option_counts['满分'] = (entry.option_counts['满分'] || 0) + 1;
+        else if (ans.earned_score > 0) entry.option_counts['部分得分'] = (entry.option_counts['部分得分'] || 0) + 1;
+        else entry.option_counts['0分'] = (entry.option_counts['0分'] || 0) + 1;
+      }
     }
   }
 
@@ -3829,7 +4342,9 @@ function computeSessionAnalytics(session, exam, roster, submissions) {
     .map((qNo) => {
       const entry = qAccum.get(qNo);
       const total = entry.answered_count;
-      const acc = total ? Number(((entry.correct_count / total) * 100).toFixed(1)) : 0;
+      const acc = entry.question_type === 'choice'
+        ? (total ? Number(((entry.correct_count / total) * 100).toFixed(1)) : 0)
+        : (entry.max_sum > 0 ? Number(((entry.earned_sum / entry.max_sum) * 100).toFixed(1)) : 0);
       const ratios = {};
       for (const [opt, cnt] of Object.entries(entry.option_counts)) {
         ratios[opt] = total ? Number(((cnt / total) * 100).toFixed(1)) : 0;
@@ -3899,6 +4414,9 @@ async function exportSessionExcel(session, exam, cls, roster, submissions, analy
     const qCols = qNos.map((q) => {
       const a = ansMap[q];
       if (!a) return '';
+      if (a.question_type && a.question_type !== 'choice') {
+        return `${a.earned_score}/${a.max_score}分 | ${(a.selected || '未作答').slice(0, 24)}`;
+      }
       if (a.is_correct) return a.selected;
       return `${a.selected || '未涂'} (正:${a.standard_answer})`;
     });
@@ -4388,6 +4906,7 @@ const AppState = {
   tmplZoom: 1.0,
   tmplSelectedId: null,
   tmplDraft: null,
+  newExamMode: 'omr', // omr | homework_ai
   // Modals
   showNewSessionModal: false,
   showSheetGenModal: false,
@@ -4876,17 +5395,31 @@ async function renderExamsListPage(root) {
         <button class="btn btn-dark" id="btn-open-gen-sheet">🖨️ 一键生成可打印标准答题卡</button>
       </div>
 
-      <form id="exam-create-form" class="card card-pad row">
-        <div style="flex:1;min-width:220px">
-          <label class="field-label">测验 / 作业名称</label>
-          <input id="new-ex-title" class="input" placeholder="例如：2026 高二历史第一次小测" required />
+      <form id="exam-create-form" class="card card-pad stack">
+        <div class="grid-2">
+          <button type="button" class="card card-pad" style="text-align:left;cursor:pointer;border:2px solid ${AppState.newExamMode === 'omr' ? 'var(--primary)' : 'var(--border)'};background:${AppState.newExamMode === 'omr' ? 'var(--primary-soft)' : '#fff'}"
+                  onclick="AppState.newExamMode='omr';renderExamsListPage(document.getElementById('view-root'))">
+            <div style="font-weight:700">涂卡答题卡模式（OMR）</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:2px">适用于红卡/黑白涂卡卷，框选一次后离线毫秒级判分</div>
+          </button>
+          <button type="button" class="card card-pad" style="text-align:left;cursor:pointer;border:2px solid ${AppState.newExamMode === 'homework_ai' ? 'var(--purple)' : 'var(--border)'};background:${AppState.newExamMode === 'homework_ai' ? 'var(--purple-soft)' : '#fff'}"
+                  onclick="AppState.newExamMode='homework_ai';renderExamsListPage(document.getElementById('view-root'))">
+            <div style="font-weight:700;color:#5b21b6">✨ 练习册 / 手写试卷 AI 直批（免画框）</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:2px">支持括号手写字母、涂改划改识别、填空题与材料简答题（需配置 AI Key）</div>
+          </button>
         </div>
-        <div style="width:180px">
-          <label class="field-label">学科（可选）</label>
-          <input id="new-ex-subj" class="input" placeholder="历史 / 数学 / 英语" />
-        </div>
-        <div style="align-self:flex-end">
-          <button class="btn btn-primary" type="submit">+ 新建模板并标定</button>
+        <div class="row">
+          <div style="flex:1;min-width:220px">
+            <label class="field-label">测验 / 作业名称</label>
+            <input id="new-ex-title" class="input" placeholder="${AppState.newExamMode === 'homework_ai' ? '例如：九年级历史 同步练习P108' : '例如：2026 高二历史第一次小测'}" required />
+          </div>
+          <div style="width:180px">
+            <label class="field-label">学科（可选）</label>
+            <input id="new-ex-subj" class="input" placeholder="历史 / 数学 / 英语" />
+          </div>
+          <div style="align-self:flex-end">
+            <button class="btn btn-primary" type="submit">${AppState.newExamMode === 'homework_ai' ? '+ 新建作业模板' : '+ 新建模板并标定'}</button>
+          </div>
         </div>
       </form>
 
@@ -4895,16 +5428,19 @@ async function renderExamsListPage(root) {
         : `<div class="grid-3">
             ${exams.map((ex) => `
               <div class="card" style="overflow:hidden;cursor:pointer" onclick="openExamEditor(${ex.id})">
-                <div style="height:170px;background:#f1f5f9;display:flex;align-items:center;justify-content:center;overflow:hidden;border-bottom:1px solid var(--border)">
+                <div style="position:relative;height:170px;background:#f1f5f9;display:flex;align-items:center;justify-content:center;overflow:hidden;border-bottom:1px solid var(--border)">
+                  <span class="badge ${ex.exam_mode === 'homework_ai' ? 'badge-purple' : 'badge-green'}" style="position:absolute;top:8px;left:8px">${ex.exam_mode === 'homework_ai' ? 'AI 作业直批' : '涂卡 OMR'}</span>
                   ${ex.blank_image_url
                     ? `<img src="${ex.blank_image_url}" style="width:100%;height:100%;object-fit:cover;object-position:top" />`
-                    : `<span style="font-size:12px;color:var(--text-subtle)">尚未上传空白基准卷</span>`}
+                    : ex.exam_mode === 'homework_ai'
+                      ? `<span style="font-size:12px;color:#5b21b6;font-weight:600">免画框直批模板（按题号答案判分）</span>`
+                      : `<span style="font-size:12px;color:var(--text-subtle)">尚未上传空白基准卷</span>`}
                 </div>
                 <div class="card-pad row-between">
                   <div style="min-width:0">
                     <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(ex.title)}</div>
                     <div style="font-size:12px;color:var(--text-muted);margin-top:2px">
-                      ${ex.subject ? esc(ex.subject) + ' · ' : ''}${(ex.answer_key || []).length} 题 · 满分 ${ex.total_score || 0} 分
+                      ${ex.subject ? esc(ex.subject) + ' · ' : ''}${ex.exam_mode === 'homework_ai' ? '全题型直批 · ' : ''}${(ex.answer_key || []).length} 题 · 满分 ${ex.total_score || 0} 分
                     </div>
                   </div>
                   <button class="btn btn-xs btn-danger-ghost" onclick="event.stopPropagation();deleteExamAction(${ex.id})">删除</button>
@@ -4921,7 +5457,7 @@ async function renderExamsListPage(root) {
     const title = document.getElementById('new-ex-title').value.trim();
     const subject = document.getElementById('new-ex-subj').value.trim();
     if (!title) return;
-    const created = await DB.createExam({ title, subject });
+    const created = await DB.createExam({ title, subject, exam_mode: AppState.newExamMode });
     await openExamEditor(created.id);
   };
 
@@ -5109,27 +5645,30 @@ async function renderExamEditorPage(root) {
   const qMeta = getDraftBlockQuestions(ex.blocks);
   const totalScore = (ex.answer_key || []).reduce((s, a) => s + (Number(a.score) || 0), 0);
 
+  const isHw = ex.exam_mode === 'homework_ai';
   root.innerHTML = `
     <div class="stack">
       <div class="page-head">
         <div>
           <button class="btn btn-xs" onclick="navigate('exams')">← 返回模板列表</button>
-          <h1 class="page-title" style="margin-top:6px">标定模板：${esc(ex.title)}</h1>
-          <p class="page-sub">当前共 ${(ex.blocks || []).length} 个涂卡区块 · ${qMeta.length} 道题 · 满分 ${totalScore} 分</p>
+          <h1 class="page-title" style="margin-top:6px">${isHw ? '作业模板' : '标定模板'}：${esc(ex.title)}</h1>
+          <p class="page-sub">${isHw ? `练习册 / 手写试卷 AI 全题型直批 · ${(ex.answer_key || []).length} 道题 · 满分 ${totalScore} 分` : `当前共 ${(ex.blocks || []).length} 个涂卡区块 · ${qMeta.length} 道题 · 满分 ${totalScore} 分`}</p>
         </div>
         <div class="row">
-          <button class="btn" id="ed-gen-sheet">🖨️ 生成标准答题卡</button>
-          <label class="btn btn-dark" style="margin:0">
-            📤 上传空白基准卷 (图片 / PDF)
-            <input type="file" id="ed-upload-blank" accept="image/*,.pdf" class="hidden" />
-          </label>
+          ${!isHw ? `
+            <button class="btn" id="ed-gen-sheet">🖨️ 生成标准答题卡</button>
+            <label class="btn btn-dark" style="margin:0">
+              📤 上传空白基准卷 (图片 / PDF)
+              <input type="file" id="ed-upload-blank" accept="image/*,.pdf" class="hidden" />
+            </label>
+          ` : ''}
           <button class="btn btn-primary" id="ed-save">💾 保存模板与答案</button>
         </div>
       </div>
 
       <div class="card card-pad row">
         <div style="flex:1;min-width:200px">
-          <label class="field-label">测验名称</label>
+          <label class="field-label">测验 / 作业名称</label>
           <input id="ed-title" class="input" value="${esc(ex.title)}" />
         </div>
         <div style="width:180px">
@@ -5138,7 +5677,63 @@ async function renderExamEditorPage(root) {
         </div>
       </div>
 
-      <div class="grid-12">
+      ${isHw ? `
+        <div class="card card-pad row-between" style="background:var(--purple-soft);border-color:var(--purple-border)">
+          <div style="max-width:720px">
+            <strong style="color:#5b21b6">✨ 练习册 / 手写试卷 AI 全题型直批模板（无需框选）</strong>
+            <div style="font-size:12.5px;color:#4c1d95;margin-top:3px">
+              支持识别括号手写字母、涂改划改、填空题与材料简答题。若不预先录入标准答案，AI 也会自动根据作业印刷题干判分（建议录好答案以保证 100% 稳定）。
+            </div>
+          </div>
+          <label class="btn btn-purple" style="margin:0;font-weight:700">
+            📷 拍参考答案页 · AI 一键提取
+            <input type="file" id="ed-extract-key" accept="image/*,.pdf" class="hidden" />
+          </label>
+        </div>
+
+        <div class="card card-pad stack">
+          <div class="row-between">
+            <strong>全题型标准答案与采分点（共 ${(ex.answer_key || []).length} 题 · 满分 ${totalScore} 分）</strong>
+            <button class="btn btn-sm btn-primary" onclick="addHomeworkQuestionRow()">+ 添加一题</button>
+          </div>
+          <div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:10px;padding:10px">
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px">
+              快捷粘贴导入（单选可直接输入如 <code>ADADD</code>；或每行一题，支持 <code>6(1). [简答 4分] 参考答案 | 采分点</code>）：
+            </div>
+            <div class="row">
+              <textarea id="hw-paste-key" class="textarea" rows="2" style="flex:1;font-family:monospace;font-size:12px" placeholder="例：&#10;1. A&#10;2. D&#10;6(1). [简答 4分] 反对封建专制制度，倡导理性 | 答出两点得满分"></textarea>
+              <button class="btn btn-dark btn-sm" onclick="parseAndApplyHwKey()">解析填入</button>
+            </div>
+          </div>
+          <div class="table-wrap" style="border:1px solid var(--border);border-radius:10px">
+            <table>
+              <thead><tr><th style="width:70px">序号</th><th style="width:95px">显示题号</th><th style="width:115px">题型</th><th>标准答案 / 参考要点</th><th>采分点说明（主观题可选）</th><th style="width:85px">分值</th><th style="width:60px">删</th></tr></thead>
+              <tbody>
+                ${(ex.answer_key || []).length === 0
+                  ? `<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--text-subtle)">暂无预设题目，可点击「添加一题」「解析填入」或「拍参考答案页 · AI 一键提取」</td></tr>`
+                  : ex.answer_key.map((k, idx) => `
+                      <tr>
+                        <td><strong>#${k.question_no}</strong></td>
+                        <td><input class="input" style="padding:4px 8px;width:80px" value="${esc(k.question_label ?? String(k.question_no))}" onchange="updateHwKeyField(${idx}, 'question_label', this.value)" /></td>
+                        <td>
+                          <select class="select" style="padding:4px 6px" onchange="updateHwKeyField(${idx}, 'question_type', this.value)">
+                            <option value="choice" ${(k.question_type || 'choice') === 'choice' ? 'selected' : ''}>选择题</option>
+                            <option value="blank" ${k.question_type === 'blank' ? 'selected' : ''}>填空题</option>
+                            <option value="subjective" ${k.question_type === 'subjective' ? 'selected' : ''}>材料简答</option>
+                          </select>
+                        </td>
+                        <td><input class="input" style="padding:4px 8px;min-width:150px" value="${esc(k.answer || '')}" placeholder="输入标准答案" onchange="updateHwKeyField(${idx}, 'answer', this.value)" /></td>
+                        <td><input class="input" style="padding:4px 8px;min-width:130px" value="${esc(k.rubric || '')}" placeholder="例：每点2分" onchange="updateHwKeyField(${idx}, 'rubric', this.value)" /></td>
+                        <td><input type="number" step="0.5" min="0" class="input" style="padding:4px 8px;width:72px;text-align:center" value="${k.score}" onchange="updateHwKeyField(${idx}, 'score', Math.max(0, Number(this.value) || 0))" /></td>
+                        <td><button class="btn btn-xs btn-danger-ghost" onclick="removeHwKeyRow(${idx})">删</button></td>
+                      </tr>
+                    `).join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : `<div class="grid-12">
         <!-- Left Canvas -->
         <div class="col-8">
           ${!ex.blank_image_url
@@ -5269,42 +5864,73 @@ async function renderExamEditorPage(root) {
             </div>
           </div>
         </div>
-      </div>
+      </div>`}
     </div>
   `;
 
   document.getElementById('ed-title').oninput = (e) => { AppState.tmplDraft.title = e.target.value; };
   document.getElementById('ed-subj').oninput = (e) => { AppState.tmplDraft.subject = e.target.value; };
-  document.getElementById('ed-gen-sheet').onclick = () => openStandardSheetGeneratorModal(ex.id);
+  const genBtn = document.getElementById('ed-gen-sheet');
+  if (genBtn) genBtn.onclick = () => openStandardSheetGeneratorModal(ex.id);
 
-  document.getElementById('ed-upload-blank').onchange = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const canvases = await fileToCanvases(file, 2000);
-      if (canvases.length === 0) throw new Error('未能解析出图像');
-      const c = canvases[0];
-      AppState.tmplDraft.blank_image_url = canvasToDataUrl(c, 0.92);
-      AppState.tmplDraft.image_width = c.width;
-      AppState.tmplDraft.image_height = c.height;
-      AppState.tmplDraft.has_fiducials = false;
-      showToast('空白基准卷已载入，请框选涂卡区块后保存', 'success');
-      await renderExamEditorPage(root);
-    } catch (err) {
-      showToast('载入失败：' + err.message, 'error');
-    } finally {
-      e.target.value = '';
-    }
-  };
+  const extractInp = document.getElementById('ed-extract-key');
+  if (extractInp) {
+    extractInp.onchange = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const settings = await DB.getSettings();
+        if (!settings.ai_provider || settings.ai_provider === 'disabled' || !settings.ai_api_key) {
+          throw new Error('请先在「系统与 AI 设置」中配置视觉大模型 API Key');
+        }
+        showToast('AI 正在识别参考答案页...', 'info', 4000);
+        const canvases = await fileToCanvases(file, 2000);
+        if (!canvases.length) throw new Error('未能解析出图像');
+        const extracted = await aiExtractAnswerKey(canvases[0], settings);
+        if (!extracted.length) throw new Error('未能从图中识别出题目，请换清晰照片');
+        AppState.tmplDraft.answer_key = extracted;
+        showToast(`AI 已提取 ${extracted.length} 道题，请核对后保存`, 'success');
+        await renderExamEditorPage(root);
+      } catch (err) {
+        showToast('提取失败：' + err.message, 'error');
+      } finally {
+        e.target.value = '';
+      }
+    };
+  }
+
+  const blankInp = document.getElementById('ed-upload-blank');
+  if (blankInp) {
+    blankInp.onchange = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const canvases = await fileToCanvases(file, 2000);
+        if (canvases.length === 0) throw new Error('未能解析出图像');
+        const c = canvases[0];
+        AppState.tmplDraft.blank_image_url = canvasToDataUrl(c, 0.92);
+        AppState.tmplDraft.image_width = c.width;
+        AppState.tmplDraft.image_height = c.height;
+        AppState.tmplDraft.has_fiducials = false;
+        showToast('空白基准卷已载入，请框选涂卡区块后保存', 'success');
+        await renderExamEditorPage(root);
+      } catch (err) {
+        showToast('载入失败：' + err.message, 'error');
+      } finally {
+        e.target.value = '';
+      }
+    };
+  }
 
   document.getElementById('ed-save').onclick = async () => {
     const d = AppState.tmplDraft;
-    if ((d.answer_key || []).length === 0 && (d.blocks || []).length > 0) {
+    if (!isHw && (d.answer_key || []).length === 0 && (d.blocks || []).length > 0) {
       syncAnswerKeyFromBlocks(false);
     }
     const saved = await DB.updateExam(d.id, {
       title: d.title,
       subject: d.subject,
+      exam_mode: d.exam_mode || 'omr',
       blank_image_url: d.blank_image_url,
       image_width: d.image_width,
       image_height: d.image_height,
@@ -5319,9 +5945,37 @@ async function renderExamEditorPage(root) {
     await renderExamEditorPage(root);
   };
 
-  if (ex.blank_image_url) {
+  if (!isHw && ex.blank_image_url) {
     mountTemplateCanvasInteractions();
   }
+}
+
+function addHomeworkQuestionRow() {
+  const d = AppState.tmplDraft;
+  d.answer_key = d.answer_key || [];
+  const nextNo = d.answer_key.length ? Math.max(...d.answer_key.map((k) => Number(k.question_no) || 0)) + 1 : 1;
+  d.answer_key.push({ question_no: nextNo, question_label: String(nextNo), question_type: 'choice', answer: 'A', score: 2, rubric: '' });
+  renderExamEditorPage(document.getElementById('view-root'));
+}
+function updateHwKeyField(idx, field, val) {
+  const item = AppState.tmplDraft.answer_key?.[idx];
+  if (!item) return;
+  item[field] = val;
+  if (field === 'score' || field === 'question_type') {
+    renderExamEditorPage(document.getElementById('view-root'));
+  }
+}
+function removeHwKeyRow(idx) {
+  AppState.tmplDraft.answer_key.splice(idx, 1);
+  renderExamEditorPage(document.getElementById('view-root'));
+}
+function parseAndApplyHwKey() {
+  const raw = document.getElementById('hw-paste-key')?.value || '';
+  const parsed = parseHomeworkAnswerText(raw, 2);
+  if (!parsed.length) return showToast('未能解析出有效题目', 'error');
+  AppState.tmplDraft.answer_key = parsed;
+  showToast(`已解析填入 ${parsed.length} 道题`, 'success');
+  renderExamEditorPage(document.getElementById('view-root'));
 }
 
 function setTmplTool(tool) {
@@ -5584,6 +6238,7 @@ const ALIGN_BADGE = {
   akaze: { label: 'AKAZE 自动对齐', cls: 'badge-green' },
   orb: { label: 'ORB 自动对齐', cls: 'badge-green' },
   fiducial: { label: '四角黑标对齐', cls: 'badge-green' },
+  ai_direct: { label: 'AI 作业直批', cls: 'badge-purple' },
   manual: { label: '手动 4 点已校正', cls: 'badge-blue' },
   failed: { label: '对齐失败 · 需4点校正', cls: 'badge-red' },
 };
@@ -5624,6 +6279,7 @@ async function renderSessionPage(root) {
             <h1 class="page-title" style="margin-top:6px">${esc(session.title)}</h1>
             <div style="font-size:12.5px;color:var(--text-muted);margin-top:2px">
               班级：${esc(cls?.name || '未知')}（${roster.length}人） · 模板：${esc(exam.title)}（满分 ${exam.total_score} 分）
+              ${exam.exam_mode === 'homework_ai' ? '<span class="badge badge-purple" style="margin-left:6px">练习册 / 手写试卷 AI 直批</span>' : ''}
             </div>
           </div>
 
@@ -5633,7 +6289,7 @@ async function renderSessionPage(root) {
               <input type="file" id="sess-upload-input" multiple accept="image/*,.pdf" class="hidden" />
             </label>
             <button class="btn btn-dark" id="sess-camera-btn">📷 摄像头拍照批阅</button>
-            <button class="btn btn-purple" id="sess-ai-batch" ${submissions.length === 0 ? 'disabled' : ''}>✨ 全卷 AI 交叉校验</button>
+            <button class="btn btn-purple" id="sess-ai-batch" ${submissions.length === 0 ? 'disabled' : ''}>✨ ${exam.exam_mode === 'homework_ai' ? '全部重新 AI 判分' : '全卷 AI 交叉校验'}</button>
             <button class="btn" id="sess-export-xlsx" ${submissions.length === 0 ? 'disabled' : ''}>📊 导出 Excel</button>
             <button class="btn" id="sess-export-zip" ${submissions.length === 0 ? 'disabled' : ''}>🗂️ 导出批改卷 ZIP</button>
           </div>
@@ -5709,7 +6365,7 @@ function switchSessionTab(tab) {
 async function handleSessionBatchFiles(fileList) {
   if (!fileList || fileList.length === 0 || !currentSessionCache) return;
   const { session, exam, roster, settings } = currentSessionCache;
-  if (!exam.blank_image_url) {
+  if (exam.exam_mode !== 'homework_ai' && !exam.blank_image_url) {
     return showToast('当前模板尚未上传空白基准卷，请先去模板中上传或生成！', 'error');
   }
   const files = Array.from(fileList);
@@ -5912,18 +6568,19 @@ function renderReviewQueueTab(body, exam, roster, submissions) {
                   <div class="row-between" style="margin-bottom:8px">
                     <div class="row">
                       <strong>${esc(sub.student_name || `试卷 #${sub.id}`)}</strong>
-                      <span class="badge badge-slate">第 ${item.question_no} 题</span>
+                      <span class="badge badge-slate">第 ${esc(item.question_label || item.question_no)} 题</span>
                       <span class="badge ${badge.cls}">${badge.label}</span>
                     </div>
                     <button class="btn btn-xs" onclick="event.stopPropagation();openSheetViewerModal(${sub.id})">整卷</button>
                   </div>
                   <div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:6px;text-align:center;min-height:68px;display:flex;align-items:center;justify-content:center;margin-bottom:8px">
-                    ${cropUrl ? `<img src="${cropUrl}" style="max-height:92px;max-width:100%;object-fit:contain" />` : `<span style="font-size:12px;color:var(--text-subtle)">暂无局部图</span>`}
+                    ${cropUrl ? `<img src="${cropUrl}" style="max-height:110px;max-width:100%;object-fit:contain" />` : `<span style="font-size:12px;color:var(--text-subtle)">暂无局部图（可点右上角「整卷」对照）</span>`}
                   </div>
-                  <div class="row-between" style="font-size:12px;color:var(--text-muted);margin-bottom:8px">
-                    <span>算法初判：<strong>${esc(item.cv_choice || '未涂')}</strong>${item.ai_choice ? ` · AI：<strong>${esc(item.ai_choice === 'MULTI' ? '多涂' : item.ai_choice)}</strong>` : ''}</span>
-                    <span>标准答案：<strong>${esc(item.standard_answer || '-')}</strong></span>
+                  <div class="row-between" style="font-size:12px;color:var(--text-muted);margin-bottom:6px">
+                    <span>${item.verified_by === 'ai_homework' ? 'AI 识别' : '算法初判'}：<strong>${esc(item.selected || '未作答')}</strong>${item.ai_choice && item.verified_by !== 'ai_homework' ? ` · AI：<strong>${esc(item.ai_choice === 'MULTI' ? '多涂' : item.ai_choice)}</strong>` : ''}</span>
+                    <span>${item.question_type && item.question_type !== 'choice' ? `得分：<strong style="color:var(--red)">${item.earned_score}/${item.max_score}</strong>` : `标准答案：<strong>${esc(item.standard_answer || '-')}</strong>`}</span>
                   </div>
+                  ${item.ai_comment ? `<div style="font-size:11.5px;color:#5b21b6;background:var(--purple-soft);border:1px solid var(--purple-border);border-radius:6px;padding:4px 8px;margin-bottom:8px">${esc(item.ai_comment)}</div>` : ''}
                   ${Object.keys(item.option_scores || {}).length > 0 ? `
                     <div class="grid-4" style="gap:6px;margin-bottom:10px">
                       ${opts.map((o) => {
@@ -5934,12 +6591,22 @@ function renderReviewQueueTab(body, exam, roster, submissions) {
                         </div>`;
                       }).join('')}
                     </div>` : ''}
-                  <div class="row">
-                    ${opts.map((o) => `
-                      <button class="btn btn-sm ${item.selected === o ? 'btn-primary' : ''}" style="flex:1" onclick="event.stopPropagation();fixReviewQuestion(${sub.id}, ${item.question_no}, '${o}')">${o}</button>
-                    `).join('')}
-                    <button class="btn btn-sm" onclick="event.stopPropagation();fixReviewQuestion(${sub.id}, ${item.question_no}, '')">标空 (X)</button>
-                  </div>
+                  ${item.question_type && item.question_type !== 'choice' ? `
+                    <div class="row" onclick="event.stopPropagation()">
+                      <button class="btn btn-xs btn-primary" onclick="fixReviewSubjectiveScore(${sub.id}, ${item.question_no}, ${item.max_score})">满分 (${item.max_score})</button>
+                      <button class="btn btn-xs" style="background:var(--amber-soft);border-color:var(--amber-border)" onclick="fixReviewSubjectiveScore(${sub.id}, ${item.question_no}, ${Number((item.max_score * 0.5).toFixed(1))})">半分</button>
+                      <button class="btn btn-xs" onclick="fixReviewSubjectiveScore(${sub.id}, ${item.question_no}, 0)">0分</button>
+                      <input id="rev-sc-${sub.id}-${item.question_no}" type="number" step="0.5" min="0" max="${item.max_score}" class="input" style="width:66px;padding:3px 6px;font-size:12px" value="${item.earned_score}" />
+                      <button class="btn btn-xs btn-dark" onclick="fixReviewSubjectiveScore(${sub.id}, ${item.question_no}, Number(document.getElementById('rev-sc-${sub.id}-${item.question_no}').value||0))">确认分值</button>
+                    </div>
+                  ` : `
+                    <div class="row">
+                      ${opts.map((o) => `
+                        <button class="btn btn-sm ${item.selected === o ? 'btn-primary' : ''}" style="flex:1" onclick="event.stopPropagation();fixReviewQuestion(${sub.id}, ${item.question_no}, '${o}')">${o}</button>
+                      `).join('')}
+                      <button class="btn btn-sm" onclick="event.stopPropagation();fixReviewQuestion(${sub.id}, ${item.question_no}, '')">标空 (X)</button>
+                    </div>
+                  `}
                 </div>
               `;
             }).join('')}
@@ -5969,6 +6636,13 @@ async function fixReviewQuestion(subId, qNo, choice) {
   const { exam, roster, settings } = currentSessionCache;
   const sub = await DB.get('submissions', subId);
   await updateSubmissionOverride(sub, exam, roster, { answers: { [qNo]: choice } }, settings.multi_partial_credit !== false);
+  await renderSessionPage(document.getElementById('view-root'));
+}
+
+async function fixReviewSubjectiveScore(subId, qNo, scoreVal) {
+  const { exam, roster, settings } = currentSessionCache;
+  const sub = await DB.get('submissions', subId);
+  await updateSubmissionOverride(sub, exam, roster, { score_overrides: { [qNo]: scoreVal } }, settings.multi_partial_credit !== false);
   await renderSessionPage(document.getElementById('view-root'));
 }
 
@@ -6011,7 +6685,7 @@ function renderAllSubmissionsTab(body, submissions) {
                   <td>${s.status === 'needs_review' ? `<span class="badge badge-amber">待复核 (${s.needs_review_count})</span>` : `<span class="badge badge-green">已确认</span>`}</td>
                   <td class="row">
                     <button class="btn btn-xs btn-primary" onclick="openSheetViewerModal(${s.id})">查看批改卷</button>
-                    <button class="btn btn-xs" onclick="openManualWarpModal(${s.id})">📐 4点校正</button>
+                    ${s.alignment_status !== 'ai_direct' ? `<button class="btn btn-xs" onclick="openManualWarpModal(${s.id})">📐 4点校正</button>` : ''}
                     <button class="btn btn-xs btn-danger-ghost" onclick="deleteSubmissionAction(${s.id})">删除</button>
                   </td>
                 </tr>
@@ -6486,8 +7160,8 @@ async function openSheetViewerModal(subId) {
               <span style="font-size:12px;color:var(--text-muted)">对 ${sub.correct_count}/${sub.total_questions} 题</span>
             </div>
             <div class="row">
-              <button class="btn btn-sm" id="sv-warp">📐 手动 4 点校正</button>
-              <button class="btn btn-sm btn-purple" id="sv-ai">✨ 触发 AI 校验此卷</button>
+              ${sub.alignment_status !== 'ai_direct' ? `<button class="btn btn-sm" id="sv-warp">📐 手动 4 点校正</button>` : ''}
+              <button class="btn btn-sm btn-purple" id="sv-ai">✨ ${exam.exam_mode === 'homework_ai' ? '重新 AI 判分' : '触发 AI 校验此卷'}</button>
               <button class="btn btn-sm btn-danger-ghost" id="sv-del">删除</button>
               <button class="btn btn-xs" onclick="closeModal()">✕</button>
             </div>
@@ -6520,16 +7194,24 @@ async function openSheetViewerModal(subId) {
                 <div class="grid-2" style="gap:8px">
                   ${(sub.answers || []).map((a) => {
                     const isEd = editingQ === a.question_no;
+                    const isSubj = Boolean(a.question_type && a.question_type !== 'choice');
                     const opts = Object.keys(a.option_scores || {}).length ? Object.keys(a.option_scores) : ['A', 'B', 'C', 'D'];
-                    const bg = a.needs_review ? 'var(--amber-soft)' : a.is_correct ? 'var(--primary-soft)' : 'var(--red-soft)';
-                    const bd = a.needs_review ? 'var(--amber-border)' : a.is_correct ? 'var(--primary-border)' : 'var(--red-border)';
+                    const bg = a.needs_review ? 'var(--amber-soft)' : a.is_correct ? 'var(--primary-soft)' : a.earned_score > 0 ? 'var(--amber-soft)' : 'var(--red-soft)';
+                    const bd = a.needs_review ? 'var(--amber-border)' : a.is_correct ? 'var(--primary-border)' : a.earned_score > 0 ? 'var(--amber-border)' : 'var(--red-border)';
                     return `
-                      <div style="border:1px solid ${bd};background:${bg};border-radius:8px;padding:7px 9px;font-size:12px">
+                      <div style="border:1px solid ${bd};background:${bg};border-radius:8px;padding:7px 9px;font-size:12px;${isSubj ? 'grid-column:span 2;' : ''}">
                         <div class="row-between" style="cursor:pointer" data-edit-q="${a.question_no}">
-                          <strong>Q${a.question_no}</strong>
-                          <span style="font-family:monospace;font-weight:700">${esc(a.selected || '空')} <span style="color:var(--text-subtle);font-weight:400">/ ${esc(a.standard_answer)}</span></span>
+                          <strong>Q${esc(a.question_label || a.question_no)}${isSubj ? ` (${a.earned_score}/${a.max_score}分)` : ''}</strong>
+                          <span style="font-family:monospace;font-weight:700;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.selected || '空')}${!isSubj ? ` <span style="color:var(--text-subtle);font-weight:400">/ ${esc(a.standard_answer)}</span>` : ''}</span>
                         </div>
-                        ${isEd ? `<div class="row" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(0,0,0,0.08)">
+                        ${a.ai_comment ? `<div style="font-size:11px;color:#5b21b6;margin-top:3px;line-height:1.35">${esc(a.ai_comment)}</div>` : ''}
+                        ${isEd && isSubj ? `<div class="row" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(0,0,0,0.08)">
+                          <button class="btn btn-xs btn-primary" data-score-q="${a.question_no}" data-score-v="${a.max_score}">满分</button>
+                          <button class="btn btn-xs" data-score-q="${a.question_no}" data-score-v="${Number((a.max_score * 0.5).toFixed(1))}">半分</button>
+                          <button class="btn btn-xs" data-score-q="${a.question_no}" data-score-v="0">0分</button>
+                          <input id="sv-sc-inp-${a.question_no}" type="number" step="0.5" min="0" max="${a.max_score}" class="input" style="width:56px;padding:2px 4px;font-size:11px" value="${a.earned_score}" />
+                          <button class="btn btn-xs btn-dark" data-score-custom="${a.question_no}">保存</button>
+                        </div>` : isEd ? `<div class="row" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(0,0,0,0.08)">
                           ${opts.map((o) => `<button class="btn btn-xs ${a.selected === o ? 'btn-dark' : ''}" data-pick-q="${a.question_no}" data-pick-v="${o}">${o}</button>`).join('')}
                           <button class="btn btn-xs" data-pick-q="${a.question_no}" data-pick-v="">空</button>
                         </div>` : ''}
@@ -6546,7 +7228,8 @@ async function openSheetViewerModal(subId) {
 
     document.getElementById('sv-m-ann').onclick = () => { imgMode = 'annotated'; renderModal(); };
     document.getElementById('sv-m-aln').onclick = () => { imgMode = 'aligned'; renderModal(); };
-    document.getElementById('sv-warp').onclick = () => { closeModal(); openManualWarpModal(sub.id); };
+    const warpBtn = document.getElementById('sv-warp');
+    if (warpBtn) warpBtn.onclick = () => { closeModal(); openManualWarpModal(sub.id); };
     document.getElementById('sv-del').onclick = async () => {
       if (!confirm('确定删除这张已上传的答题卡记录吗？')) return;
       await DB.delete('submissions', sub.id);
@@ -6589,6 +7272,26 @@ async function openSheetViewerModal(subId) {
         const qn = Number(el.dataset.pickQ);
         const val = el.dataset.pickV;
         sub = await updateSubmissionOverride(sub, exam, roster, { answers: { [qn]: val } }, settings.multi_partial_credit !== false);
+        editingQ = null;
+        renderModal();
+        renderSessionPage(document.getElementById('view-root'));
+      };
+    });
+    modal.querySelectorAll('[data-score-q]').forEach((el) => {
+      el.onclick = async () => {
+        const qn = Number(el.dataset.scoreQ);
+        const sc = Number(el.dataset.scoreV) || 0;
+        sub = await updateSubmissionOverride(sub, exam, roster, { score_overrides: { [qn]: sc } }, settings.multi_partial_credit !== false);
+        editingQ = null;
+        renderModal();
+        renderSessionPage(document.getElementById('view-root'));
+      };
+    });
+    modal.querySelectorAll('[data-score-custom]').forEach((el) => {
+      el.onclick = async () => {
+        const qn = Number(el.dataset.scoreCustom);
+        const sc = Number(document.getElementById(`sv-sc-inp-${qn}`)?.value) || 0;
+        sub = await updateSubmissionOverride(sub, exam, roster, { score_overrides: { [qn]: sc } }, settings.multi_partial_credit !== false);
         editingQ = null;
         renderModal();
         renderSessionPage(document.getElementById('view-root'));
@@ -6942,6 +7645,9 @@ window.addEventListener('keydown', (e) => {
     const subId = Number(subIdStr);
     const qNo = Number(qNoStr);
     if (!subId || !qNo) return;
+    const sub = currentSessionCache?.submissions?.find((s) => s.id === subId);
+    const ansItem = sub?.answers?.find((a) => a.question_no === qNo);
+    if (ansItem && ansItem.question_type && ansItem.question_type !== 'choice') return;
     e.preventDefault();
     fixReviewQuestion(subId, qNo, key === 'X' ? '' : key);
   }

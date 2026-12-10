@@ -536,3 +536,133 @@ def render_annotated_sheet(
     draw.text((rx1 + int(14 * scale), ry1 + int(82 * scale)), sub_str, fill=(71, 85, 105), font=font_sub)
 
     return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+
+def crop_homework_bbox(img_bgr: np.ndarray, bbox: list[float]) -> np.ndarray | None:
+    """Crop an enlarged region around a normalized homework answer [x, y, w, h] box."""
+    if not bbox or len(bbox) != 4:
+        return None
+    h, w = img_bgr.shape[:2]
+    bx, by, bw, bh = bbox
+    pad_x = max(0.08, bw * 0.6)
+    pad_y = max(0.035, bh * 0.45)
+    x1 = max(0, int(round((bx - pad_x) * w)))
+    y1 = max(0, int(round((by - pad_y) * h)))
+    x2 = min(w, int(round((bx + bw + pad_x * 0.5) * w)))
+    y2 = min(h, int(round((by + bh + pad_y) * h)))
+    if x2 <= x1 + 8 or y2 <= y1 + 8:
+        return None
+    crop = img_bgr[y1:y2, x1:x2].copy()
+    if crop.shape[1] < 520:
+        scale = 520.0 / max(1, crop.shape[1])
+        crop = cv2.resize(crop, (520, max(1, int(round(crop.shape[0] * scale)))), interpolation=cv2.INTER_CUBIC)
+    return crop
+
+
+def render_annotated_homework(
+    img_bgr: np.ndarray,
+    answers: list[AnswerResultItem],
+    student_label: str,
+    score: float,
+    max_score: float,
+    correct_count: int,
+    total_questions: int,
+) -> np.ndarray:
+    """Draw red/green grading boxes, score badges, and top-right summary stamp onto a homework photo."""
+    pil_img = Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil_img, "RGBA")
+    w, h = pil_img.size
+    scale = max(0.75, min(1.5, w / 1200.0))
+
+    font_tag = _load_font(int(17 * scale))
+    font_title = _load_font(int(20 * scale))
+    font_score = _load_font(int(30 * scale))
+    font_sub = _load_font(int(15 * scale))
+
+    unboxed_tags: list[tuple[str, tuple[int, int, int]]] = []
+
+    for item in answers:
+        lbl = item.question_label or str(item.question_no)
+        if item.needs_review:
+            rgb = (217, 119, 6)  # amber
+            tag_text = f"Q{lbl} ? ({item.selected or '待核'})"
+        elif item.is_correct:
+            rgb = (22, 163, 74)  # green
+            tag_text = f"Q{lbl} ✓ +{item.earned_score:g}"
+        elif item.earned_score > 0:
+            rgb = (217, 119, 6)  # amber partial
+            tag_text = f"Q{lbl} 半对 {item.earned_score:g}/{item.max_score:g}"
+        else:
+            rgb = (220, 38, 38)  # red
+            if item.question_type == "choice" and item.standard_answer:
+                tag_text = f"Q{lbl} ✗ 正:{item.standard_answer}"
+            else:
+                tag_text = f"Q{lbl} ✗ {item.earned_score:g}/{item.max_score:g}"
+
+        if item.bbox and len(item.bbox) == 4:
+            bx, by, bw, bh = item.bbox
+            x1 = max(2, int(round(bx * w)))
+            y1 = max(2, int(round(by * h)))
+            x2 = min(w - 2, int(round((bx + bw) * w)))
+            y2 = min(h - 2, int(round((by + bh) * h)))
+            if x2 > x1 + 4 and y2 > y1 + 4:
+                draw.rectangle([(x1, y1), (x2, y2)], outline=rgb + (235,), fill=rgb + (24,), width=max(2, int(2.5 * scale)))
+                # Place badge cleanly to the right or just above box
+                tw_approx = int(len(tag_text) * 11 * scale + 14 * scale)
+                tx = x2 + int(6 * scale) if x2 + tw_approx + 8 < w else max(4, x1)
+                ty = y1 if x2 + tw_approx + 8 < w else max(4, y1 - int(24 * scale))
+                draw.rounded_rectangle(
+                    [(tx, ty), (min(w - 4, tx + tw_approx), min(h - 4, ty + int(24 * scale)))],
+                    radius=int(5 * scale),
+                    fill=(255, 255, 255, 228),
+                    outline=rgb + (235,),
+                    width=max(1, int(1.5 * scale)),
+                )
+                draw.text((tx + int(6 * scale), ty + int(2 * scale)), tag_text, fill=rgb + (255,), font=font_tag)
+                continue
+
+        unboxed_tags.append((tag_text, rgb))
+
+    # Top-right score stamp
+    card_w = int(290 * scale)
+    card_h = int(112 * scale)
+    margin = int(18 * scale)
+    rx2 = w - margin
+    ry1 = margin
+    rx1 = max(margin, rx2 - card_w)
+    ry2 = ry1 + card_h
+
+    draw.rounded_rectangle(
+        [(rx1, ry1), (rx2, ry2)],
+        radius=int(10 * scale),
+        fill=(255, 255, 255, 245),
+        outline=(220, 38, 38, 255),
+        width=max(2, int(3 * scale)),
+    )
+    score_str = f"{score:g} / {max_score:g} 分"
+    name_str = student_label or "未匹配学生"
+    sub_str = f"全对 {correct_count}/{total_questions} 题 · AI直批"
+    draw.text((rx1 + int(14 * scale), ry1 + int(10 * scale)), name_str, fill=(15, 23, 42, 255), font=font_title)
+    draw.text((rx1 + int(14 * scale), ry1 + int(40 * scale)), score_str, fill=(220, 38, 38, 255), font=font_score)
+    draw.text((rx1 + int(14 * scale), ry1 + int(82 * scale)), sub_str, fill=(71, 85, 105, 255), font=font_sub)
+
+    # Compact summary list below stamp for any questions without bbox
+    if unboxed_tags:
+        cy = ry2 + int(10 * scale)
+        line_h = int(24 * scale)
+        box_h = min(h - cy - 12, len(unboxed_tags) * line_h + int(12 * scale))
+        if box_h > line_h:
+            draw.rounded_rectangle(
+                [(rx1, cy), (rx2, cy + box_h)],
+                radius=int(8 * scale),
+                fill=(255, 255, 255, 232),
+                outline=(203, 213, 225, 255),
+                width=1,
+            )
+            for idx, (t_txt, rgb) in enumerate(unboxed_tags):
+                ty = cy + int(6 * scale) + idx * line_h
+                if ty + line_h > cy + box_h:
+                    break
+                draw.text((rx1 + int(10 * scale), ty), t_txt, fill=rgb + (255,), font=font_tag)
+
+    return cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
