@@ -180,6 +180,7 @@ class SubmissionOverrideRequest(BaseModel):
     answers: dict[int, str] | None = None  # {question_no: "A" | "B" | "" | text ...}
     score_overrides: dict[int, float] | None = None
     comment_overrides: dict[int, str] | None = None
+    bbox_overrides: dict[int, list[float]] | None = None
     confirm_all_questions: bool = False
 
 
@@ -187,11 +188,12 @@ class SettingsPayload(BaseModel):
     ai_provider: Literal["disabled", "gemini", "openai_compatible"] = "disabled"
     ai_mode: Literal["smart", "full_cross_check"] = "smart"
     ai_api_key: str = ""
-    ai_base_url: str = ""
-    ai_model: str = "gemini-2.5-flash"
+    ai_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    ai_model: str = "gemini-3.5-flash-lite"
     omr_fill_threshold: float = Field(default=0.22, ge=0.05, le=0.7)
     omr_low_threshold: float = Field(default=0.11, ge=0.02, le=0.5)
     omr_margin_threshold: float = Field(default=0.09, ge=0.01, le=0.5)
+    homework_refine_bbox: bool = True
 
 
 class TestAiResponse(BaseModel):

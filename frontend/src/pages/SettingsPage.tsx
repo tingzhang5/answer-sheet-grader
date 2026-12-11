@@ -7,12 +7,95 @@ const DEFAULT_CFG: SettingsPayload = {
   ai_provider: 'disabled',
   ai_mode: 'smart',
   ai_api_key: '',
-  ai_base_url: '',
-  ai_model: 'gemini-2.5-flash',
+  ai_base_url: 'https://generativelanguage.googleapis.com/v1beta',
+  ai_model: 'gemini-3.5-flash-lite',
   omr_fill_threshold: 0.22,
   omr_low_threshold: 0.11,
   omr_margin_threshold: 0.09,
+  homework_refine_bbox: true,
 }
+
+interface AiPresetItem {
+  id: string
+  label: string
+  tag?: string
+  provider: SettingsPayload['ai_provider']
+  baseUrl: string
+  model: string
+}
+
+const AI_PRESETS: AiPresetItem[] = [
+  {
+    id: 'gemini',
+    label: 'Gemini 3.5 Flash Lite',
+    provider: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'gemini-3.5-flash-lite',
+  },
+  {
+    id: 'qwen3',
+    label: '通义千问 Qwen3-VL-Plus',
+    tag: '国内推荐',
+    provider: 'openai_compatible',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen3-vl-plus',
+  },
+  {
+    id: 'qwen_max',
+    label: '通义千问 Qwen-VL-Max',
+    tag: '国内直连',
+    provider: 'openai_compatible',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen-vl-max',
+  },
+  {
+    id: 'doubao',
+    label: '豆包视觉（火山方舟）',
+    tag: '国内高性价比',
+    provider: 'openai_compatible',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    model: 'doubao-1-5-vision-pro-32k',
+  },
+  {
+    id: 'glm45',
+    label: '智谱 GLM-4.5V',
+    tag: '国内直连',
+    provider: 'openai_compatible',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    model: 'glm-4.5v',
+  },
+  {
+    id: 'glm_flash',
+    label: '智谱 GLM-4V-Flash',
+    tag: '免费档',
+    provider: 'openai_compatible',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    model: 'glm-4v-flash',
+  },
+  {
+    id: 'siliconflow',
+    label: '硅基流动 Qwen2.5-VL-72B',
+    tag: '国内聚合',
+    provider: 'openai_compatible',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    model: 'Qwen/Qwen2.5-VL-72B-Instruct',
+  },
+  {
+    id: 'kimi',
+    label: '月之暗面 Kimi 视觉',
+    tag: '国内直连',
+    provider: 'openai_compatible',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    model: 'moonshot-v1-8k-vision-preview',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI GPT-4o-mini',
+    provider: 'openai_compatible',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini',
+  },
+]
 
 export const SettingsPage: React.FC = () => {
   const [cfg, setCfg] = useState<SettingsPayload>(DEFAULT_CFG)
@@ -25,7 +108,33 @@ export const SettingsPage: React.FC = () => {
   useEffect(() => {
     api
       .getSettings()
-      .then(setCfg)
+      .then((loaded) => {
+        const normalized: SettingsPayload = {
+          ...loaded,
+          ai_base_url:
+            loaded.ai_provider === 'gemini' && !loaded.ai_base_url.trim()
+              ? 'https://generativelanguage.googleapis.com/v1beta'
+              : loaded.ai_base_url,
+        }
+        setCfg(normalized)
+        if (normalized.ai_provider !== 'disabled' && normalized.ai_api_key.trim()) {
+          setTesting(true)
+          api
+            .testAiConnection(normalized)
+            .then(setTestResult)
+            .catch((err: any) =>
+              setTestResult({
+                ok: false,
+                provider: normalized.ai_provider,
+                model: normalized.ai_model,
+                latency_ms: 0,
+                message: err?.message || '自动测试连接异常',
+                raw_reply: '',
+              }),
+            )
+            .finally(() => setTesting(false))
+        }
+      })
       .finally(() => setLoading(false))
   }, [])
 
@@ -36,6 +145,7 @@ export const SettingsPage: React.FC = () => {
     try {
       const updated = await api.updateSettings(cfg)
       setCfg(updated)
+      window.dispatchEvent(new Event('asg-settings-updated'))
       setSaveMsg('设置已保存')
       setTimeout(() => setSaveMsg(''), 2500)
     } finally {
@@ -63,29 +173,13 @@ export const SettingsPage: React.FC = () => {
     }
   }
 
-  const applyPreset = (preset: 'gemini' | 'qwen' | 'openai') => {
-    if (preset === 'gemini') {
-      setCfg((prev) => ({
-        ...prev,
-        ai_provider: 'gemini',
-        ai_base_url: 'https://generativelanguage.googleapis.com/v1beta',
-        ai_model: 'gemini-2.5-flash',
-      }))
-    } else if (preset === 'qwen') {
-      setCfg((prev) => ({
-        ...prev,
-        ai_provider: 'openai_compatible',
-        ai_base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-        ai_model: 'qwen-vl-max',
-      }))
-    } else {
-      setCfg((prev) => ({
-        ...prev,
-        ai_provider: 'openai_compatible',
-        ai_base_url: 'https://api.openai.com/v1',
-        ai_model: 'gpt-4o-mini',
-      }))
-    }
+  const applyPreset = (preset: AiPresetItem) => {
+    setCfg((prev) => ({
+      ...prev,
+      ai_provider: preset.provider,
+      ai_base_url: preset.baseUrl,
+      ai_model: preset.model,
+    }))
   }
 
   if (loading) {
@@ -109,7 +203,7 @@ export const SettingsPage: React.FC = () => {
             <div>
               <h2 className="font-bold text-slate-900 text-base">视觉大模型双引擎配置</h2>
               <p className="text-xs text-slate-500">
-                支持 Gemini 原生与 OpenAI 兼容视觉接口（如通义千问 Qwen-VL、豆包视觉、GPT-4o）。注：纯文本模型（如 DeepSeek 对话版）不支持直接看图。
+                支持 Gemini 原生与国内直连 OpenAI 兼容视觉接口（通义千问 / 豆包 / 智谱 / 硅基流动 / Kimi / GPT-4o）。注：纯文本模型（如 DeepSeek 对话版）不支持直接看图。
               </p>
             </div>
           </div>
@@ -119,13 +213,25 @@ export const SettingsPage: React.FC = () => {
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {[
             { id: 'disabled', title: '关闭（纯本地离线）', desc: 'OpenCV + 本地免费 OCR，零费用' },
-            { id: 'gemini', title: 'Gemini 原生接口', desc: '推荐 gemini-2.5-flash，手写与识图强' },
-            { id: 'openai_compatible', title: 'OpenAI 兼容视觉接口', desc: '支持 Qwen-VL / 硅基流动 / GPT-4o' },
+            { id: 'gemini', title: 'Gemini 原生接口', desc: '推荐 gemini-3.5-flash-lite，手写与识图强' },
+            { id: 'openai_compatible', title: '国内 / OpenAI 兼容接口', desc: '通义千问 / 豆包 / 智谱 / 硅基流动 / Kimi / GPT-4o' },
           ].map((opt) => (
             <button
               key={opt.id}
               type="button"
-              onClick={() => setCfg((prev) => ({ ...prev, ai_provider: opt.id as SettingsPayload['ai_provider'] }))}
+              onClick={() =>
+                setCfg((prev) => {
+                  const nextProv = opt.id as SettingsPayload['ai_provider']
+                  return {
+                    ...prev,
+                    ai_provider: nextProv,
+                    ai_base_url:
+                      nextProv === 'gemini' && !prev.ai_base_url.trim()
+                        ? 'https://generativelanguage.googleapis.com/v1beta'
+                        : prev.ai_base_url,
+                  }
+                })
+              }
               className={`p-3.5 rounded-xl border text-left transition ${
                 cfg.ai_provider === opt.id
                   ? 'border-emerald-600 bg-emerald-50/70 ring-1 ring-emerald-500'
@@ -141,29 +247,45 @@ export const SettingsPage: React.FC = () => {
         {cfg.ai_provider !== 'disabled' && (
           <div className="space-y-4 pt-2 border-t border-slate-100">
             {/* Presets */}
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="text-slate-500">常用参数快填：</span>
-              <button
-                type="button"
-                onClick={() => applyPreset('gemini')}
-                className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700"
-              >
-                Gemini 2.5 Flash
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPreset('qwen')}
-                className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700"
-              >
-                阿里云百炼 Qwen-VL-Max
-              </button>
-              <button
-                type="button"
-                onClick={() => applyPreset('openai')}
-                className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700"
-              >
-                OpenAI GPT-4o-mini
-              </button>
+            <div className="space-y-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-slate-500">一键填入常用视觉模型：</span>
+                {AI_PRESETS.map((preset) => {
+                  const isActive =
+                    cfg.ai_provider === preset.provider &&
+                    cfg.ai_model.trim() === preset.model &&
+                    cfg.ai_base_url.trim().replace(/\/+$/, '') === preset.baseUrl
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applyPreset(preset)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border transition ${
+                        isActive
+                          ? 'bg-emerald-50 border-emerald-500 text-emerald-900 font-semibold'
+                          : 'bg-slate-100 border-transparent hover:bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      <span>{preset.label}</span>
+                      {preset.tag && (
+                        <span className="px-1 py-0.5 rounded text-[10px] bg-white/80 text-emerald-700 border border-emerald-200">
+                          {preset.tag}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+              {cfg.ai_base_url.includes('volces.com') && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900">
+                  火山方舟提示：模型名称请填你在方舟控制台开通的视觉模型 ID（或自建推理接入点 ID <code className="font-mono">ep-xxxx</code>）。
+                </div>
+              )}
+              {cfg.ai_provider === 'openai_compatible' && !cfg.ai_model.toLowerCase().includes('gemini') && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-slate-600">
+                  已自动启用国产 / OpenAI 视觉模型兼容：使用 <code className="font-mono">bbox_2d [xmin, ymin, xmax, ymax]</code> 定位坐标与 JSON 自动降级重试，避免切换模型后红绿框偏位或参数报错。
+                </div>
+              )}
             </div>
 
             {/* Dual-engine mode */}
@@ -204,7 +326,7 @@ export const SettingsPage: React.FC = () => {
                   type="text"
                   value={cfg.ai_model}
                   onChange={(e) => setCfg((prev) => ({ ...prev, ai_model: e.target.value }))}
-                  placeholder="gemini-2.5-flash"
+                  placeholder="gemini-3.5-flash-lite"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
                 />
               </div>
@@ -237,6 +359,21 @@ export const SettingsPage: React.FC = () => {
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
               />
             </div>
+
+            <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer bg-purple-50/60 border border-purple-200 rounded-xl p-3">
+              <input
+                type="checkbox"
+                checked={cfg.homework_refine_bbox}
+                onChange={(e) => setCfg((prev) => ({ ...prev, homework_refine_bbox: e.target.checked }))}
+                className="mt-0.5 rounded border-slate-300 text-purple-600"
+              />
+              <span>
+                <strong className="text-purple-900">练习册 AI 直批启用「二次纯定位校准」</strong>
+                <span className="block text-slate-500 mt-0.5">
+                  先完成判分，再用一次轻量级纯坐标识别精准校准每道题的红绿框位置，大幅改善密集书页和弯曲边缘偏移（约增加 2~3 秒/页）。
+                </span>
+              </span>
+            </label>
 
             <div className="flex flex-wrap items-center gap-3">
               <button

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { FileCheck2, LayoutDashboard, Settings, Users } from 'lucide-react'
+import { FileCheck2, LayoutDashboard, Settings, Sparkles, Users } from 'lucide-react'
+import { api } from './api'
 import { ClassesPage } from './pages/ClassesPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { ExamsPage } from './pages/ExamsPage'
@@ -7,14 +8,78 @@ import { MobileCapturePage } from './pages/MobileCapturePage'
 import { SessionPage } from './pages/SessionPage'
 import { SettingsPage } from './pages/SettingsPage'
 
+type AiBadgeState = {
+  state: 'idle' | 'testing' | 'ok' | 'error' | 'disabled'
+  label: string
+  title: string
+}
+
 export function App() {
   const [pathname, setPathname] = useState<string>(() => window.location.pathname)
+  const [aiBadge, setAiBadge] = useState<AiBadgeState>({
+    state: 'idle',
+    label: '检查 AI 中...',
+    title: '正在检查视觉 AI 配置与连通性',
+  })
 
   useEffect(() => {
     const onPop = () => setPathname(window.location.pathname)
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
+
+  useEffect(() => {
+    if (/^\/mobile\/\d+\/?$/.test(pathname)) return
+    let cancelled = false
+    const checkAi = async () => {
+      try {
+        const cfg = await api.getSettings()
+        if (cancelled) return
+        if (cfg.ai_provider === 'disabled' || !cfg.ai_api_key.trim()) {
+          setAiBadge({
+            state: 'disabled',
+            label: '纯本地模式',
+            title: '点击前往设置启用 Gemini 或其他视觉大模型',
+          })
+          return
+        }
+        setAiBadge({
+          state: 'testing',
+          label: `AI 检测中 · ${cfg.ai_model}`,
+          title: '正在自动测试视觉大模型连通性...',
+        })
+        const res = await api.testAiConnection(cfg)
+        if (cancelled) return
+        if (res.ok) {
+          setAiBadge({
+            state: 'ok',
+            label: `AI 已就绪 · ${res.latency_ms}ms`,
+            title: `${cfg.ai_model} 连接正常：${res.message}`,
+          })
+        } else {
+          setAiBadge({
+            state: 'error',
+            label: 'AI 连接异常',
+            title: res.message,
+          })
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setAiBadge({
+            state: 'error',
+            label: 'AI 检测失败',
+            title: err?.message || '无法检查 AI 连接',
+          })
+        }
+      }
+    }
+    checkAi()
+    window.addEventListener('asg-settings-updated', checkAi)
+    return () => {
+      cancelled = true
+      window.removeEventListener('asg-settings-updated', checkAi)
+    }
+  }, [pathname.startsWith('/mobile/')])
 
   const navigate = (path: string) => {
     if (path === pathname) return
@@ -57,25 +122,44 @@ export function App() {
             </div>
           </div>
 
-          <nav className="flex items-center gap-1">
-            {navItems.map((item) => {
-              const Icon = item.icon
-              return (
-                <button
-                  key={item.path}
-                  onClick={() => navigate(item.path)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition ${
-                    item.active
-                      ? 'bg-emerald-50 text-emerald-800'
-                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                  <span className="hidden sm:inline">{item.label}</span>
-                </button>
-              )
-            })}
-          </nav>
+          <div className="flex items-center gap-2">
+            {aiBadge.state !== 'idle' && (
+              <button
+                type="button"
+                onClick={() => navigate('/settings')}
+                title={aiBadge.title}
+                className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition ${
+                  aiBadge.state === 'ok'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                    : aiBadge.state === 'error'
+                      ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                      : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{aiBadge.label}</span>
+              </button>
+            )}
+            <nav className="flex items-center gap-1">
+              {navItems.map((item) => {
+                const Icon = item.icon
+                return (
+                  <button
+                    key={item.path}
+                    onClick={() => navigate(item.path)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition ${
+                      item.active
+                        ? 'bg-emerald-50 text-emerald-800'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                    <span className="hidden sm:inline">{item.label}</span>
+                  </button>
+                )
+              })}
+            </nav>
+          </div>
         </div>
       </header>
 

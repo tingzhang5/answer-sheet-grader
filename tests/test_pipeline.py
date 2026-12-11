@@ -22,13 +22,19 @@ os.environ["ASG_DATA_DIR"] = _TEST_DATA_DIR
 from backend.config import find_chinese_font  # noqa: E402
 from backend.database import init_db  # noqa: E402
 from backend.main import app  # noqa: E402
-from backend.models import AnswerResultItem, BubbleBlock  # noqa: E402
+from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock  # noqa: E402
 from backend.services.ai_verifier import (  # noqa: E402
+    _extract_item_bbox,
+    _extract_json_object,
+    _parse_box_2d,
+    ai_grade_homework_page,
     ai_recognize_student,
     ai_verify_questions,
     apply_ai_bubble_results,
+    call_vision_model_json,
 )
 from backend.services.image_utils import encode_image_jpeg_bytes, read_image_bgr  # noqa: E402
+from backend.services.ocr_engine import match_student_to_roster  # noqa: E402
 from backend.services.omr_engine import compute_cell_boxes  # noqa: E402
 
 def _load_or_build_reference_card() -> np.ndarray:
@@ -425,7 +431,7 @@ def test_ai_dual_engine_parsing_and_merge_logic(monkeypatch):
         "ai_provider": "gemini",
         "ai_api_key": "fake-key",
         "ai_base_url": "",
-        "ai_model": "gemini-2.5-flash",
+        "ai_model": "gemini-3.5-flash-lite",
     }
     sid, conf, raw, _, needs_rev = ai_recognize_student(base_bgr[90:130, 35:180], roster, set(), gem_settings)
     assert sid == 1
@@ -460,3 +466,430 @@ def test_ai_dual_engine_parsing_and_merge_logic(monkeypatch):
     assert merged[1].needs_review is True
     assert merged[2].status == "ai_conflict"
     assert merged[2].needs_review is True
+
+
+def test_homework_box_2d_two_pass_and_override(monkeypatch):
+    # 1. box_2d parsing & fallback checks
+    assert _parse_box_2d([150, 250, 210, 320]) == [0.25, 0.15, 0.07, 0.06]
+    assert _parse_box_2d([210, 320, 150, 250]) == [0.25, 0.15, 0.07, 0.06]  # swapped axes
+    assert _parse_box_2d([0, 0, 950, 960]) == []  # reject full-page box
+    assert _extract_item_bbox({"box_2d": [150, 250, 210, 320], "bbox": [0.1, 0.1, 0.05, 0.05]}) == [0.25, 0.15, 0.07, 0.06]
+    assert _extract_item_bbox({"bbox": [0.1, 0.2, 0.05, 0.04]}) == [0.1, 0.2, 0.05, 0.04]
+
+    base_bgr = _load_or_build_reference_card()
+    answer_key = [
+        AnswerKeyItem(question_no=1, question_label="1", question_type="choice", answer="B", score=2.0),
+        AnswerKeyItem(question_no=2, question_label="2", question_type="choice", answer="D", score=2.0),
+    ]
+    roster = [{"id": 1, "student_no": "202601", "name": "张三"}]
+
+    class FakeResp:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    orig_post = httpx.Client.post
+    calls = {"count": 0}
+
+    def fake_two_pass_post(self, url, **kwargs):
+        if "generateContent" not in str(url):
+            return orig_post(self, url, **kwargs)
+        calls["count"] += 1
+        prompt = kwargs["json"]["contents"][0]["parts"][0]["text"]
+        if "不需要判分" in prompt:
+            # Pass 2 pure localization
+            return FakeResp(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "boxes": [
+                                                    {"question_no": 1, "box_2d": [140, 260, 190, 310]},
+                                                    {"question_no": 2, "box_2d": [300, 820, 350, 870]},
+                                                ]
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+        # Pass 1 grading
+        return FakeResp(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "student_raw_text": "张三",
+                                            "student_name": "张三",
+                                            "student_no": "202601",
+                                            "student_confidence": 0.95,
+                                            "results": [
+                                                {"question_no": 1, "question_label": "1", "question_type": "choice", "student_answer": "A", "max_score": 2, "earned_score": 0, "confidence": 0.95, "needs_review": False, "box_2d": [90, 260, 140, 310]},
+                                                {"question_no": 2, "question_label": "2", "question_type": "choice", "student_answer": "D", "max_score": 2, "earned_score": 2, "confidence": 0.96, "needs_review": False, "box_2d": [260, 820, 310, 870]},
+                                            ],
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", fake_two_pass_post)
+    gem_settings = {
+        "ai_provider": "gemini",
+        "ai_api_key": "fake-key",
+        "ai_base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "ai_model": "gemini-3.5-flash-lite",
+        "homework_refine_bbox": "true",
+    }
+
+    answers, sid, _, _, _, _ = ai_grade_homework_page(base_bgr, answer_key, roster, set(), gem_settings, subject="历史")
+    assert calls["count"] == 2
+    assert sid == 1
+    assert answers[0].bbox == [0.26, 0.14, 0.05, 0.05]
+    assert answers[1].bbox == [0.82, 0.3, 0.05, 0.05]
+
+    # 3. Verify Pass 2 failure falls back gracefully to Pass 1 boxes
+    def fake_pass2_fail(self, url, **kwargs):
+        if "generateContent" not in str(url):
+            return orig_post(self, url, **kwargs)
+        prompt = kwargs["json"]["contents"][0]["parts"][0]["text"]
+        if "不需要判分" in prompt:
+            raise RuntimeError("simulated timeout")
+        return fake_two_pass_post(self, url, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "post", fake_pass2_fail)
+    answers_fb, *_ = ai_grade_homework_page(base_bgr, answer_key, roster, set(), gem_settings)
+    assert answers_fb[0].bbox == [0.26, 0.09, 0.05, 0.05]
+
+    # 4. Verify PUT /api/submissions/{id}/override supports bbox_overrides in homework_ai session
+    with TestClient(app) as client:
+        client.put(
+            "/api/settings",
+            json={
+                "ai_provider": "gemini",
+                "ai_mode": "smart",
+                "ai_api_key": "fake-key",
+                "ai_base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "ai_model": "gemini-3.5-flash-lite",
+                "homework_refine_bbox": True,
+            },
+        )
+        cls_id = client.post("/api/classes", json={"name": "九年级2班"}).json()["id"]
+        client.post(f"/api/classes/{cls_id}/students", json={"student_no": "202601", "name": "张三"})
+        ex_id = client.post("/api/exams", json={"title": "同步练习P108", "subject": "历史", "exam_mode": "homework_ai"}).json()["id"]
+        client.put(
+            f"/api/exams/{ex_id}",
+            json={
+                "exam_mode": "homework_ai",
+                "answer_key": [
+                    {"question_no": 1, "question_label": "1", "question_type": "choice", "answer": "B", "score": 2.0},
+                    {"question_no": 2, "question_label": "2", "question_type": "choice", "answer": "D", "score": 2.0},
+                ],
+            },
+        )
+        sess_id = client.post("/api/sessions", json={"exam_id": ex_id, "class_id": cls_id}).json()["id"]
+
+        monkeypatch.setattr(httpx.Client, "post", fake_two_pass_post)
+        up = client.post(
+            f"/api/sessions/{sess_id}/upload",
+            files={"files": ("hw.jpg", encode_image_jpeg_bytes(base_bgr), "image/jpeg")},
+        )
+        assert up.status_code == 200
+        sub_id = up.json()["submissions"][0]["id"]
+
+        ovr = client.put(
+            f"/api/submissions/{sub_id}/override",
+            json={"bbox_overrides": {1: [0.275, 0.155, 0.045, 0.04]}},
+        )
+        assert ovr.status_code == 200
+        q1 = next(a for a in ovr.json()["answers"] if a["question_no"] == 1)
+        assert q1["bbox"] == [0.275, 0.155, 0.045, 0.04]
+
+
+def test_duplicate_student_names_and_submissions(monkeypatch):
+    dup_roster = [
+        {"id": 10, "student_no": "202601", "name": "张三"},
+        {"id": 20, "student_no": "202615", "name": "张三"},
+        {"id": 30, "student_no": "202602", "name": "李四"},
+    ]
+
+    # 1. Pure local matching: Paper 1 & Paper 2 without student_no must BOTH require review
+    sid1, _, cands1, rev1 = match_student_to_roster("张三", dup_roster, set())
+    assert sid1 in (10, 20)
+    assert rev1 is True
+    assert [c.student_id for c in cands1[:2]] == [10, 20]
+
+    sid2, _, cands2, rev2 = match_student_to_roster("张三", dup_roster, {10})
+    assert sid2 == 20
+    assert rev2 is True
+    assert {c.student_id for c in cands2[:2]} == {10, 20}
+
+    # With distinguishing student_no written on paper -> resolves uniquely without review
+    sid_u, _, _, rev_u = match_student_to_roster("张三 202615", dup_roster, set())
+    assert sid_u == 20
+    assert rev_u is False
+
+    base_bgr = _load_or_build_reference_card()
+    answer_key = [AnswerKeyItem(question_no=1, question_label="1", question_type="choice", answer="B", score=2.0)]
+
+    class FakeResp:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    orig_post = httpx.Client.post
+    ai_scenario = {"raw": "张三", "no": "202601"}
+
+    def fake_dup_gemini_post(self, url, **kwargs):
+        if "generateContent" not in str(url):
+            return orig_post(self, url, **kwargs)
+        prompt = kwargs["json"]["contents"][0]["parts"][0]["text"]
+        if "不需要判分" in prompt:
+            return FakeResp({"candidates": [{"content": {"parts": [{"text": json.dumps({"boxes": [{"question_no": 1, "box_2d": [140, 260, 190, 310]}]})}]}}]})
+        if "student_raw_text" in prompt:
+            payload = {
+                "student_raw_text": ai_scenario["raw"],
+                "student_name": "张三",
+                "student_no": ai_scenario["no"],
+                "student_confidence": 0.98,
+                "results": [
+                    {"question_no": 1, "question_label": "1", "question_type": "choice", "student_answer": "B", "max_score": 2, "earned_score": 2, "confidence": 0.96, "needs_review": False, "box_2d": [140, 260, 190, 310]},
+                ],
+            }
+        else:
+            payload = {
+                "raw_text": ai_scenario["raw"],
+                "student_name": "张三",
+                "student_no": ai_scenario["no"],
+                "confidence": 0.98,
+            }
+        return FakeResp({"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]})
+
+    monkeypatch.setattr(httpx.Client, "post", fake_dup_gemini_post)
+    gem_settings = {
+        "ai_provider": "gemini",
+        "ai_api_key": "fake-key",
+        "ai_base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "ai_model": "gemini-3.5-flash-lite",
+        "homework_refine_bbox": "false",
+    }
+
+    # 2. AI guard: hallucinated student_no when paper has no digits MUST still require review
+    sid_rec, _, _, cands_rec, rev_rec = ai_recognize_student(base_bgr[90:130, 35:180], dup_roster, set(), gem_settings)
+    assert sid_rec == 10
+    assert rev_rec is True
+    assert {c.student_id for c in cands_rec[:2]} == {10, 20}
+
+    _, sid_hw, _, _, cands_hw, rev_hw = ai_grade_homework_page(base_bgr, answer_key, dup_roster, set(), gem_settings)
+    assert sid_hw == 10
+    assert rev_hw is True
+    assert {c.student_id for c in cands_hw[:2]} == {10, 20}
+
+    # When paper genuinely has "张三 202615" -> uniquely matches 202615 张三
+    ai_scenario["raw"] = "张三 202615"
+    ai_scenario["no"] = "202615"
+    sid_rec2, _, _, _, rev_rec2 = ai_recognize_student(base_bgr[90:130, 35:180], dup_roster, set(), gem_settings)
+    assert sid_rec2 == 20
+    assert rev_rec2 is False
+    _, sid_hw2, _, _, _, rev_hw2 = ai_grade_homework_page(base_bgr, answer_key, dup_roster, set(), gem_settings)
+    assert sid_hw2 == 20
+    assert rev_hw2 is False
+
+    # 3. Full FastAPI flow: 2 same-name sheets without student_no -> both flagged; duplicate upload flagged; reassign clears
+    ai_scenario["raw"] = "张三"
+    ai_scenario["no"] = ""
+    with TestClient(app) as client:
+        client.put(
+            "/api/settings",
+            json={
+                "ai_provider": "gemini",
+                "ai_mode": "smart",
+                "ai_api_key": "fake-key",
+                "ai_base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "ai_model": "gemini-3.5-flash-lite",
+                "homework_refine_bbox": False,
+            },
+        )
+        cls_id = client.post("/api/classes", json={"name": "重名测试班"}).json()["id"]
+        stu1_id = client.post(f"/api/classes/{cls_id}/students", json={"student_no": "202601", "name": "张三"}).json()["id"]
+        stu2_id = client.post(f"/api/classes/{cls_id}/students", json={"student_no": "202615", "name": "张三"}).json()["id"]
+
+        ex_id = client.post("/api/exams", json={"title": "重名拦截测试", "subject": "历史", "exam_mode": "homework_ai"}).json()["id"]
+        client.put(
+            f"/api/exams/{ex_id}",
+            json={
+                "exam_mode": "homework_ai",
+                "answer_key": [{"question_no": 1, "question_label": "1", "question_type": "choice", "answer": "B", "score": 2.0}],
+            },
+        )
+        sess_id = client.post("/api/sessions", json={"exam_id": ex_id, "class_id": cls_id}).json()["id"]
+
+        monkeypatch.setattr(httpx.Client, "post", fake_dup_gemini_post)
+        jpg = encode_image_jpeg_bytes(base_bgr)
+        up = client.post(
+            f"/api/sessions/{sess_id}/upload",
+            files=[("files", ("p1.jpg", jpg, "image/jpeg")), ("files", ("p2.jpg", jpg, "image/jpeg"))],
+        )
+        assert up.status_code == 200
+        subs = up.json()["submissions"]
+        assert len(subs) == 2
+        for s in subs:
+            assert s["name_needs_review"] is True
+            assert "同班重名" in s["warning_message"]
+            assert {c["student_id"] for c in s["name_candidates"][:2]} == {stu1_id, stu2_id}
+
+        # Confirm sub1 as stu1, then mistakenly assign sub2 to stu1 -> duplicate submission warning
+        ovr1 = client.put(f"/api/submissions/{subs[0]['id']}/override", json={"student_id": stu1_id, "confirm_name": True})
+        assert ovr1.status_code == 200
+        assert ovr1.json()["warning_message"] == ""
+
+        ovr_dup = client.put(f"/api/submissions/{subs[1]['id']}/override", json={"student_id": stu1_id, "confirm_name": True})
+        assert ovr_dup.status_code == 200
+        assert "已有提交记录" in ovr_dup.json()["warning_message"]
+
+        # Reassign sub2 to stu2 -> duplicate warning clears completely
+        ovr_fix = client.put(f"/api/submissions/{subs[1]['id']}/override", json={"student_id": stu2_id, "confirm_name": True})
+        assert ovr_fix.status_code == 200
+        assert ovr_fix.json()["warning_message"] == ""
+        assert ovr_fix.json()["name_needs_review"] is False
+
+
+def test_chinese_vision_models_compat_and_bbox(monkeypatch):
+    # 1. Reasoning <think> tag stripping even when invalid braces appear inside think block
+    parsed_think = _extract_json_object('<think>先思考 {invalid: json} 然后输出</think>\n```json\n{"status": "ok", "v": 1}\n```')
+    assert parsed_think == {"status": "ok", "v": 1}
+
+    # 2. Coordinate compatibility: xyxy 0..1000 and pixel-scale > 1000
+    assert _parse_box_2d([250, 150, 320, 210], order="xyxy") == [0.25, 0.15, 0.07, 0.06]
+    assert _parse_box_2d([1500, 300, 1700, 450], order="xyxy", img_w=2000, img_h=1000) == [0.75, 0.3, 0.1, 0.15]
+    assert _extract_item_bbox({"bbox_2d": [260, 140, 310, 190]}) == [0.26, 0.14, 0.05, 0.05]
+
+    base_bgr = _load_or_build_reference_card()
+    h_img, w_img = base_bgr.shape[:2]
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict, raw_text: str = ""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = raw_text or json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    # 3. Verify automatic retry without response_format & temperature on OpenAI-compatible 400
+    retry_calls = []
+
+    def fake_oai_compat_post(self, url, **kwargs):
+        retry_calls.append(dict(kwargs.get("json") or {}))
+        if len(retry_calls) == 1:
+            assert kwargs["json"].get("response_format") == {"type": "json_object"}
+            return FakeResp(400, {"error": {"message": "response_format is not supported with temperature"}}, raw_text="response_format not supported; temperature invalid")
+        assert "response_format" not in kwargs["json"]
+        assert "temperature" not in kwargs["json"]
+        return FakeResp(200, {"choices": [{"message": {"content": "<think>{ignore}</think>{\"ok\": true}"}}]})
+
+    monkeypatch.setattr(httpx.Client, "post", fake_oai_compat_post)
+    qwen_settings = {
+        "ai_provider": "openai_compatible",
+        "ai_api_key": "fake-qwen-key",
+        "ai_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "ai_model": "qwen3-vl-plus",
+        "homework_refine_bbox": "true",
+    }
+    res_json, _ = call_vision_model_json(base_bgr, "hello", qwen_settings)
+    assert res_json == {"ok": True}
+    assert len(retry_calls) == 2
+
+    # 4. Verify homework grading + Pass-2 refinement prompt asks Chinese VL models for bbox_2d (xyxy)
+    prompts_seen = []
+
+    def fake_qwen_homework_post(self, url, **kwargs):
+        prompt = kwargs["json"]["messages"][0]["content"][0]["text"]
+        prompts_seen.append(prompt)
+        if "不需要判分" in prompt:
+            assert "bbox_2d: [xmin, ymin, xmax, ymax]" in prompt
+            # Q1 returns 0..1000 bbox_2d, Q2 returns pixel-scale bbox_2d > 1000
+            return FakeResp(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "boxes": [
+                                            {"question_no": 1, "bbox_2d": [260, 140, 310, 190]},
+                                            {"question_no": 2, "bbox_2d": [round(w_img * 0.8), round(h_img * 0.3), round(w_img * 0.85), round(h_img * 0.35)]},
+                                        ]
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        assert "bbox_2d: [xmin, ymin, xmax, ymax]" in prompt
+        return FakeResp(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "<think>思考过程...</think>" + json.dumps(
+                                {
+                                    "student_raw_text": "张三",
+                                    "student_name": "张三",
+                                    "student_no": "202601",
+                                    "student_confidence": 0.96,
+                                    "results": [
+                                        {"question_no": 1, "question_label": "1", "question_type": "choice", "student_answer": "B", "max_score": 2, "earned_score": 2, "confidence": 0.95, "needs_review": False, "bbox_2d": [250, 130, 300, 180]},
+                                        {"question_no": 2, "question_label": "2", "question_type": "choice", "student_answer": "D", "max_score": 2, "earned_score": 2, "confidence": 0.95, "needs_review": False, "bbox_2d": [800, 290, 850, 340]},
+                                    ],
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", fake_qwen_homework_post)
+    big_bgr = cv2.resize(base_bgr, (2048, 1466))
+    h_img, w_img = big_bgr.shape[:2]
+    answer_key = [
+        AnswerKeyItem(question_no=1, question_label="1", question_type="choice", answer="B", score=2.0),
+        AnswerKeyItem(question_no=2, question_label="2", question_type="choice", answer="D", score=2.0),
+    ]
+    roster = [{"id": 1, "student_no": "202601", "name": "张三"}]
+    answers, sid, *_ = ai_grade_homework_page(big_bgr, answer_key, roster, set(), qwen_settings, subject="历史")
+    assert sid == 1
+    assert len(prompts_seen) == 2
+    assert answers[0].bbox == [0.26, 0.14, 0.05, 0.05]
+    assert abs(answers[1].bbox[0] - 0.8) < 0.005
+    assert abs(answers[1].bbox[1] - 0.3) < 0.005
+
+
+

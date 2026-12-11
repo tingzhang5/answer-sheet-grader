@@ -65,9 +65,10 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ai_provider": "disabled",
     "ai_mode": "smart",
     "ai_api_key": "",
-    "ai_base_url": "",
-    "ai_model": "gemini-2.5-flash",
+    "ai_base_url": "https://generativelanguage.googleapis.com/v1beta",
+    "ai_model": "gemini-3.5-flash-lite",
     "omr_fill_threshold": "0.22",
     "omr_low_threshold": "0.11",
     "omr_margin_threshold": "0.09",
+    "homework_refine_bbox": "true",
 }

@@ -136,6 +136,7 @@ export const api = {
       answers?: Record<number, string>
       score_overrides?: Record<number, number>
       comment_overrides?: Record<number, string>
+      bbox_overrides?: Record<number, number[]>
       confirm_all_questions?: boolean
     },
   ) =>

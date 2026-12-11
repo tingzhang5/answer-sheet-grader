@@ -16,7 +16,7 @@ from backend.services.ai_verifier import (
     apply_ai_bubble_results,
 )
 from backend.services.image_utils import read_image_bgr, save_image_bgr
-from backend.services.ocr_engine import extract_text_from_crop, match_student_to_roster
+from backend.services.ocr_engine import build_name_match_warnings, extract_text_from_crop, match_student_to_roster
 from backend.services.omr_engine import (
     align_to_template,
     crop_name_regions,
@@ -102,6 +102,19 @@ def serialize_submission(row: sqlite3.Row, conn: sqlite3.Connection) -> dict[str
     }
 
 
+def _merge_name_warnings(existing_warning: str, new_name_warnings: list[str]) -> str:
+    kept = [
+        part.strip()
+        for part in (existing_warning or "").split(" | ")
+        if part.strip() and not part.strip().startswith("同班重名（") and not part.strip().startswith("该生（")
+    ]
+    for w in new_name_warnings:
+        w_clean = w.strip()
+        if w_clean and w_clean not in kept:
+            kept.append(w_clean)
+    return " | ".join(kept)
+
+
 def _summarize_answers(answers: list[AnswerResultItem]) -> tuple[float, float, int, int, int]:
     score = round(sum(a.earned_score for a in answers), 2)
     max_score = round(sum(a.max_score for a in answers), 2)
@@ -169,6 +182,7 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
         score, max_score, correct_count, total_questions, bubble_review_count = _summarize_answers(answers)
         needs_review_total = bubble_review_count + (1 if name_needs_review else 0)
         status = "needs_review" if needs_review_total > 0 else "graded"
+        _, _, hw_name_warnings = build_name_match_warnings(student_id, roster, assigned_ids, ocr_raw_text)
 
         student_label = "未匹配学生"
         if student_id is not None:
@@ -218,7 +232,7 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
                     json.dumps([a.model_dump() for a in answers], ensure_ascii=False),
                     needs_review_total,
                     status,
-                    "",
+                    " | ".join(hw_name_warnings),
                 ),
             )
             new_id = int(cur.lastrowid)
@@ -281,6 +295,11 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
             )
     else:
         warnings.append("模板未框选姓名/学号区，请手动选择学生归属。")
+
+    _, _, omr_name_warnings = build_name_match_warnings(student_id, roster, assigned_ids, ocr_raw_text)
+    for w in omr_name_warnings:
+        if w not in warnings:
+            warnings.append(w)
 
     # Vision AI bubble verification
     if ai_enabled and align_ok and blocks:
@@ -366,9 +385,10 @@ def recompute_and_save_submission(
     answer_overrides: dict[int, str] | None = None,
     score_overrides: dict[int, float] | None = None,
     comment_overrides: dict[int, str] | None = None,
+    bbox_overrides: dict[int, list[float]] | None = None,
     confirm_all_questions: bool = False,
 ) -> dict[str, Any]:
-    """Apply teacher overrides (student assignment, answers, scores, comments) and regenerate annotation."""
+    """Apply teacher overrides (student assignment, answers, scores, comments, box coords) and regenerate annotation."""
     with db_session() as conn:
         sub = conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
         if not sub:
@@ -387,11 +407,21 @@ def recompute_and_save_submission(
         overrides = answer_overrides or {}
         sc_overrides = score_overrides or {}
         cm_overrides = comment_overrides or {}
+        bx_overrides = bbox_overrides or {}
         updated_answers: list[AnswerResultItem] = []
 
         for item in answers:
             item = item.model_copy()
             q_no = item.question_no
+            if q_no in bx_overrides:
+                raw_b = bx_overrides[q_no]
+                if isinstance(raw_b, (list, tuple)) and len(raw_b) == 4:
+                    bx = max(0.0, min(0.98, float(raw_b[0])))
+                    by = max(0.0, min(0.98, float(raw_b[1])))
+                    bw = max(0.01, min(1.0 - bx, float(raw_b[2])))
+                    bh = max(0.01, min(1.0 - by, float(raw_b[3])))
+                    item.bbox = [round(bx, 4), round(by, 4), round(bw, 4), round(bh, 4)]
+
             has_any_override = (q_no in overrides) or (q_no in sc_overrides) or (q_no in cm_overrides)
             if has_any_override:
                 if q_no in overrides:
@@ -446,10 +476,30 @@ def recompute_and_save_submission(
         status = "needs_review" if needs_review_total > 0 else "graded"
 
         student_label = "未匹配学生"
+        srow = None
         if student_id is not None:
             srow = conn.execute("SELECT student_no, name FROM students WHERE id = ?", (student_id,)).fetchone()
             if srow:
                 student_label = f"{srow['name']} ({srow['student_no']})" if srow["student_no"] else str(srow["name"])
+
+        warning_message = str(sub["warning_message"] or "")
+        if set_student or confirm_name:
+            new_name_warnings: list[str] = []
+            if student_id is not None:
+                dup_row = conn.execute(
+                    "SELECT id FROM submissions WHERE session_id = ? AND student_id = ? AND id != ? LIMIT 1",
+                    (sub["session_id"], student_id, submission_id),
+                ).fetchone()
+                if dup_row:
+                    dup_label = (
+                        f"{srow['student_no']} {srow['name']}".strip()
+                        if srow and srow["student_no"]
+                        else (str(srow["name"]) if srow else f"#{student_id}")
+                    )
+                    new_name_warnings.append(
+                        f"该生（{dup_label}）在本场考试已有提交记录，疑似重复上传或同班重名，请核对"
+                    )
+            warning_message = _merge_name_warnings(warning_message, new_name_warnings)
 
         aligned_bgr = read_image_bgr(resolve_upload_path(sub["aligned_image_path"]))
         if exam_mode == "homework_ai":
@@ -480,7 +530,7 @@ def recompute_and_save_submission(
             UPDATE submissions
             SET student_id = ?, name_needs_review = ?, answers_json = ?,
                 score = ?, max_score = ?, correct_count = ?, total_questions = ?,
-                needs_review_count = ?, status = ?,
+                needs_review_count = ?, status = ?, warning_message = ?,
                 alignment_status = CASE WHEN ? THEN 'ok:manual' ELSE alignment_status END,
                 updated_at = datetime('now', 'localtime')
             WHERE id = ?
@@ -495,6 +545,7 @@ def recompute_and_save_submission(
                 total_questions,
                 needs_review_total,
                 status,
+                warning_message,
                 1 if confirm_all_questions else 0,
                 submission_id,
             ),
@@ -576,6 +627,10 @@ def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_chec
     align_failed = str(sub["alignment_status"]).startswith("failed")
     needs_review_total = bubble_review_count + (1 if name_needs_review else 0) + (1 if align_failed else 0)
     status = "needs_review" if needs_review_total > 0 else "graded"
+    ambig_dup, is_dup_sub, rev_name_warnings = build_name_match_warnings(student_id, roster, assigned_ids, ocr_raw_text)
+    if not name_needs_review and ambig_dup:
+        rev_name_warnings = [w for w in rev_name_warnings if not w.startswith("同班重名（")]
+    merged_warning = _merge_name_warnings(str(sub["warning_message"] or ""), rev_name_warnings)
 
     student_label = "未匹配学生"
     if student_id is not None:
@@ -613,7 +668,8 @@ def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_chec
             SET student_id = ?, student_match_confidence = ?, ocr_raw_text = ?,
                 name_candidates_json = ?, name_needs_review = ?, answers_json = ?,
                 score = ?, max_score = ?, correct_count = ?, total_questions = ?,
-                needs_review_count = ?, status = ?, updated_at = datetime('now', 'localtime')
+                needs_review_count = ?, status = ?, warning_message = ?,
+                updated_at = datetime('now', 'localtime')
             WHERE id = ?
             """,
             (
@@ -629,6 +685,7 @@ def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_chec
                 total_questions,
                 needs_review_total,
                 status,
+                merged_warning,
                 submission_id,
             ),
         )

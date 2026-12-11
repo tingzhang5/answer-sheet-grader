@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  AlertTriangle,
   ArrowLeft,
   Download,
   FileSpreadsheet,
@@ -14,6 +15,12 @@ import { QRUploadModal } from '../components/QRUploadModal'
 import { ReviewQueue } from '../components/ReviewQueue'
 import { SheetViewerModal } from '../components/SheetViewerModal'
 import type { SessionAnalytics, SessionDetailResponse, SubmissionItem } from '../types'
+import {
+  getDuplicateNameMap,
+  getDuplicateSubmissionGroups,
+  getStudentSubmissionMap,
+  getSubmissionDuplicateInfo,
+} from '../utils/rosterWarnings'
 
 interface Props {
   sessionId: number
@@ -99,6 +106,17 @@ export const SessionPage: React.FC<Props> = ({ sessionId, navigate }) => {
     )
     api.getSessionAnalytics(sessionId).then(setAnalytics)
   }
+
+  const dupNameMap = useMemo(() => getDuplicateNameMap(detail?.roster || []), [detail?.roster])
+  const subMap = useMemo(() => getStudentSubmissionMap(detail?.submissions || []), [detail?.submissions])
+  const dupSubGroups = useMemo(
+    () => getDuplicateSubmissionGroups(detail?.roster || [], detail?.submissions || []),
+    [detail?.roster, detail?.submissions],
+  )
+  const subById = useMemo(
+    () => new Map((detail?.submissions || []).map((s) => [s.id, s])),
+    [detail?.submissions],
+  )
 
   if (!detail || !analytics) {
     return <div className="p-10 text-center text-slate-400 text-sm">正在加载批阅工作台...</div>
@@ -199,6 +217,27 @@ export const SessionPage: React.FC<Props> = ({ sessionId, navigate }) => {
         </div>
       </div>
 
+      {dupSubGroups.length > 0 && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900 flex flex-wrap items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span className="font-semibold">检测到 {dupSubGroups.length} 名学生存在重复提交：</span>
+          {dupSubGroups.map((grp) => (
+            <button
+              key={grp.student_id}
+              type="button"
+              onClick={() => {
+                const target = subById.get(grp.subIds[0])
+                if (target) setViewerSub(target)
+              }}
+              className="px-2 py-0.5 rounded-md bg-white border border-rose-200 text-rose-800 hover:bg-rose-100 font-medium"
+            >
+              {grp.student_no ? `${grp.student_no} ` : ''}
+              {grp.name}（{grp.subIds.length}份）
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Tabs */}
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-1">
         <button
@@ -271,47 +310,60 @@ export const SessionPage: React.FC<Props> = ({ sessionId, navigate }) => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {detail.submissions.map((sub) => (
-                    <tr
-                      key={sub.id}
-                      onClick={() => setViewerSub(sub)}
-                      className="hover:bg-slate-50 cursor-pointer transition"
-                    >
-                      <td className="px-4 py-3 font-mono text-slate-600">{sub.student_no || '-'}</td>
-                      <td className="px-4 py-3 font-semibold text-slate-900">
-                        {sub.student_name || <span className="text-amber-600">未匹配 (#{sub.id})</span>}
-                      </td>
-                      <td className="px-4 py-3 font-bold text-rose-600">
-                        {sub.score} <span className="text-xs font-normal text-slate-400">/ {sub.max_score}</span>
-                      </td>
-                      <td className="px-4 py-3 text-slate-600">
-                        {sub.correct_count} / {sub.total_questions}
-                      </td>
-                      <td className="px-4 py-3">
-                        {sub.status === 'needs_review' ? (
-                          <span className="px-2 py-0.5 rounded-full text-xs bg-amber-100 text-amber-800 font-medium">
-                            待复核 ({sub.needs_review_count})
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded-full text-xs bg-emerald-100 text-emerald-800 font-medium">
-                            已确认
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <a
-                          href={sub.annotated_image_url}
-                          download={`${sub.student_name || sub.id}_批改.jpg`}
-                          onClick={(e) => e.stopPropagation()}
-                          className="inline-flex items-center gap-1 text-xs text-slate-600 hover:text-emerald-700 mr-3"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          下载批改图
-                        </a>
-                        <span className="text-xs font-medium text-emerald-600">查看 / 改判</span>
-                      </td>
-                    </tr>
-                  ))}
+                  {detail.submissions.map((sub) => {
+                    const dupInfo = getSubmissionDuplicateInfo(sub, detail.roster, detail.submissions, dupNameMap, subMap)
+                    return (
+                      <tr
+                        key={sub.id}
+                        onClick={() => setViewerSub(sub)}
+                        className="hover:bg-slate-50 cursor-pointer transition"
+                      >
+                        <td className="px-4 py-3 font-mono text-slate-600">{sub.student_no || '-'}</td>
+                        <td className="px-4 py-3 font-semibold text-slate-900">
+                          <span>{sub.student_name || <span className="text-amber-600">未匹配 (#{sub.id})</span>}</span>
+                          {dupInfo.isDupName && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-medium">
+                              重名
+                            </span>
+                          )}
+                          {dupInfo.isDupSubmission && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200 text-[11px] font-medium">
+                              重复交卷 ({dupInfo.dupSubIds.length}份)
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-bold text-rose-600">
+                          {sub.score} <span className="text-xs font-normal text-slate-400">/ {sub.max_score}</span>
+                        </td>
+                        <td className="px-4 py-3 text-slate-600">
+                          {sub.correct_count} / {sub.total_questions}
+                        </td>
+                        <td className="px-4 py-3">
+                          {sub.status === 'needs_review' ? (
+                            <span className="px-2 py-0.5 rounded-full text-xs bg-amber-100 text-amber-800 font-medium">
+                              待复核 ({sub.needs_review_count})
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-xs bg-emerald-100 text-emerald-800 font-medium">
+                              已确认
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <a
+                            href={sub.annotated_image_url}
+                            download={`${sub.student_name || sub.id}_批改.jpg`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="inline-flex items-center gap-1 text-xs text-slate-600 hover:text-emerald-700 mr-3"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            下载批改图
+                          </a>
+                          <span className="text-xs font-medium text-emerald-600">查看 / 改判</span>
+                        </td>
+                      </tr>
+                    )
+                  })}
                 </tbody>
               </table>
             </div>
@@ -357,6 +409,7 @@ export const SessionPage: React.FC<Props> = ({ sessionId, navigate }) => {
         <SheetViewerModal
           submission={viewerSub}
           roster={detail.roster}
+          submissions={detail.submissions}
           onClose={() => setViewerSub(null)}
           onUpdated={handleSubUpdated}
           onDeleted={handleSubDeleted}

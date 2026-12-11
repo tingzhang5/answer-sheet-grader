@@ -1277,13 +1277,14 @@ const DEFAULT_SETTINGS = {
   ai_provider: 'disabled',
   ai_mode: 'smart',
   ai_api_key: '',
-  ai_base_url: '',
-  ai_model: 'gemini-2.5-flash',
+  ai_base_url: 'https://generativelanguage.googleapis.com/v1beta',
+  ai_model: 'gemini-3.5-flash-lite',
   omr_fill_threshold: 0.22,
   omr_low_threshold: 0.11,
   omr_margin_threshold: 0.09,
   multi_partial_credit: true,
   adaptive_omr: true,
+  homework_refine_bbox: true,
 };
 
 let dbInstancePromise = null;
@@ -1364,7 +1365,17 @@ const DB = {
 
   async getSettings() {
     const saved = await this.get('settings', 'app_settings');
-    return { ...DEFAULT_SETTINGS, ...(saved || {}) };
+    const merged = { ...DEFAULT_SETTINGS, ...(saved || {}) };
+    if (DEFAULT_SETTINGS.ai_api_key && !String(saved?.ai_api_key || '').trim()) {
+      merged.ai_provider = DEFAULT_SETTINGS.ai_provider;
+      merged.ai_base_url = DEFAULT_SETTINGS.ai_base_url;
+      merged.ai_model = DEFAULT_SETTINGS.ai_model;
+      merged.ai_api_key = DEFAULT_SETTINGS.ai_api_key;
+      await this.put('settings', { ...merged, id: 'app_settings' });
+    } else if (merged.ai_provider === 'gemini' && !String(merged.ai_base_url || '').trim()) {
+      merged.ai_base_url = 'https://generativelanguage.googleapis.com/v1beta';
+    }
+    return merged;
   },
 
   async saveSettings(next) {
@@ -3034,6 +3045,34 @@ function cropHomeworkBboxCanvas(rawCanvas, bbox) {
   return c;
 }
 
+function _rectsOverlap(a, b, pad = 3) {
+  return !(a[2] + pad <= b[0] || b[2] + pad <= a[0] || a[3] + pad <= b[1] || b[3] + pad <= a[1]);
+}
+
+function _strokeFillRoundRect(ctx, x, y, w, h, r, fillStyle, strokeStyle, lineWidth) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+  if (fillStyle) {
+    ctx.fillStyle = fillStyle;
+    ctx.fill();
+  }
+  if (strokeStyle) {
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  }
+}
+
 function renderAnnotatedHomeworkCanvas(rawCanvas, answers, studentLabel, score, maxScore, correctCount, totalQuestions) {
   const canvas = cloneCanvas(rawCanvas);
   const w = canvas.width;
@@ -3043,22 +3082,29 @@ function renderAnnotatedHomeworkCanvas(rawCanvas, answers, studentLabel, score, 
   const fontFam = '"PingFang SC", "Microsoft YaHei", sans-serif';
   const unboxedTags = [];
 
+  const cardW = Math.round(290 * sc);
+  const cardH = Math.round(114 * sc);
+  const margin = Math.round(18 * sc);
+  const rx = Math.max(margin, w - margin - cardW);
+  const ry = margin;
+  const placedRects = [[rx, ry, rx + cardW, ry + cardH]];
+
   for (const item of answers || []) {
     const lbl = item.question_label || String(item.question_no);
     let color = '#dc2626';
-    let fillBg = 'rgba(220, 38, 38, 0.08)';
+    let fillBg = 'rgba(220, 38, 38, 0.07)';
     let tagText = '';
     if (item.needs_review) {
       color = '#d97706';
-      fillBg = 'rgba(217, 119, 6, 0.10)';
+      fillBg = 'rgba(217, 119, 6, 0.08)';
       tagText = `Q${lbl} ? (${item.selected || '待核'})`;
     } else if (item.is_correct) {
       color = '#16a34a';
-      fillBg = 'rgba(22, 163, 74, 0.08)';
+      fillBg = 'rgba(22, 163, 74, 0.07)';
       tagText = `Q${lbl} ✓ +${item.earned_score}`;
     } else if (item.earned_score > 0) {
       color = '#d97706';
-      fillBg = 'rgba(217, 119, 6, 0.10)';
+      fillBg = 'rgba(217, 119, 6, 0.08)';
       tagText = `Q${lbl} 半对 ${item.earned_score}/${item.max_score}`;
     } else {
       tagText = item.question_type === 'choice' && item.standard_answer
@@ -3074,22 +3120,54 @@ function renderAnnotatedHomeworkCanvas(rawCanvas, answers, studentLabel, score, 
       const y2 = Math.min(h - 2, Math.round((by + bh) * h));
       if (x2 > x1 + 4 && y2 > y1 + 4) {
         ctx.save();
-        ctx.fillStyle = fillBg;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = Math.max(2, Math.round(2.5 * sc));
-        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        _strokeFillRoundRect(ctx, x1, y1, x2 - x1, y2 - y1, Math.max(3, Math.round(6 * sc)), fillBg, color, Math.max(2, Math.round(2 * sc)));
 
-        ctx.font = `700 ${Math.round(16 * sc)}px ${fontFam}`;
-        const tw = Math.ceil(ctx.measureText(tagText).width + 12 * sc);
+        ctx.font = `700 ${Math.round(15 * sc)}px ${fontFam}`;
+        const tw = Math.ceil(ctx.measureText(tagText).width + 14 * sc);
         const th = Math.round(24 * sc);
-        const tx = x2 + 6 * sc + tw < w ? x2 + Math.round(6 * sc) : Math.max(4, x1);
-        const ty = x2 + 6 * sc + tw < w ? y1 : Math.max(4, y1 - th - 2);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-        ctx.fillRect(tx, ty, Math.min(w - 4 - tx, tw), th);
-        ctx.strokeRect(tx, ty, Math.min(w - 4 - tx, tw), th);
+        const gap = Math.max(4, Math.round(6 * sc));
+        const candidates = [
+          [x2 + gap, y1, x2 + gap + tw, y1 + th],
+          [x1, y1 - gap - th, x1 + tw, y1 - gap],
+          [x1, y2 + gap, x1 + tw, y2 + gap + th],
+          [x1 - gap - tw, y1, x1 - gap, y1 + th],
+        ];
+        let chosen = null;
+        for (const cand of candidates) {
+          if (cand[0] >= 4 && cand[1] >= 4 && cand[2] <= w - 4 && cand[3] <= h - 4) {
+            if (!placedRects.some((r) => _rectsOverlap(cand, r))) {
+              chosen = cand;
+              break;
+            }
+          }
+        }
+        if (!chosen) {
+          const fx1 = Math.min(w - 4 - tw, Math.max(4, x2 + gap + tw <= w - 4 ? x2 + gap : x1));
+          const fy1 = Math.max(4, Math.min(h - 4 - th, y1));
+          for (let step = 0; step < 4; step++) {
+            const ty = Math.min(h - 4 - th, fy1 + step * (th + 3));
+            const trial = [fx1, ty, fx1 + tw, ty + th];
+            if (!placedRects.some((r) => _rectsOverlap(trial, r))) {
+              chosen = trial;
+              break;
+            }
+          }
+          if (!chosen) chosen = [fx1, fy1, Math.min(w - 4, fx1 + tw), Math.min(h - 4, fy1 + th)];
+        }
+        placedRects.push(chosen);
+        _strokeFillRoundRect(
+          ctx,
+          chosen[0],
+          chosen[1],
+          chosen[2] - chosen[0],
+          chosen[3] - chosen[1],
+          Math.round(5 * sc),
+          'rgba(255, 255, 255, 0.94)',
+          color,
+          Math.max(1, Math.round(1.5 * sc)),
+        );
         ctx.fillStyle = color;
-        ctx.fillText(tagText, tx + Math.round(6 * sc), ty + Math.round(17 * sc));
+        ctx.fillText(tagText, chosen[0] + Math.round(7 * sc), chosen[1] + Math.round(17 * sc));
         ctx.restore();
         continue;
       }
@@ -3098,11 +3176,6 @@ function renderAnnotatedHomeworkCanvas(rawCanvas, answers, studentLabel, score, 
   }
 
   // Top-right score stamp
-  const cardW = Math.round(290 * sc);
-  const cardH = Math.round(114 * sc);
-  const margin = Math.round(18 * sc);
-  const rx = Math.max(margin, w - margin - cardW);
-  const ry = margin;
   const rad = Math.round(10 * sc);
 
   ctx.save();
@@ -3183,18 +3256,174 @@ function lcsRatio(a, b) {
   return (2 * dp[m][n]) / (m + n);
 }
 
-function matchStudentToRoster(rawText, roster, assignedIds = new Set()) {
+function findSameNamePeers(name, roster) {
+  const target = String(name || '').trim();
+  if (!target || !roster) return [];
+  return roster.filter((s) => String(s.name || '').trim() === target);
+}
+
+function getDuplicateNameMap(roster) {
+  const byName = new Map();
+  for (const stu of roster || []) {
+    const nm = String(stu.name || '').trim();
+    if (!nm) continue;
+    if (!byName.has(nm)) byName.set(nm, []);
+    byName.get(nm).push(stu);
+  }
+  const dupMap = new Map();
+  for (const [nm, list] of byName.entries()) {
+    if (list.length > 1) dupMap.set(nm, list);
+  }
+  return dupMap;
+}
+
+function peerMatchesDigitSource(sNo, rawSourceText, digitsInRaw, tokens2Plus, explicitNo = '') {
+  if (!sNo) return false;
+  for (const d of tokens2Plus) {
+    if (d === sNo || sNo.endsWith(d) || d.endsWith(sNo)) return true;
+  }
+  if (/^\d+$/.test(sNo)) {
+    const sInt = parseInt(sNo, 10);
+    for (const d of digitsInRaw) {
+      if (/^\d+$/.test(d) && parseInt(d, 10) === sInt) return true;
+    }
+  }
+  const exp = String(explicitNo || '').trim();
+  if (exp && digitsInRaw.length > 0) {
+    const expSupported =
+      rawSourceText.includes(exp) ||
+      digitsInRaw.some(
+        (d) =>
+          d === exp ||
+          (d.length >= 2 && (exp.endsWith(d) || d.endsWith(exp))) ||
+          (/^\d+$/.test(d) && /^\d+$/.test(exp) && parseInt(d, 10) === parseInt(exp, 10)),
+      );
+    if (expSupported && (exp === sNo || (/^\d+$/.test(exp) && /^\d+$/.test(sNo) && parseInt(exp, 10) === parseInt(sNo, 10)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUniqueStudentNoMatch(peers, rawSourceText, explicitNo = '') {
+  const src = String(rawSourceText || '');
+  const digitsInRaw = src.match(/\d+/g) || [];
+  if (peers.length > 1 && digitsInRaw.length === 0) return null;
+  const tokens2Plus = src.match(/\d{2,}/g) || [];
+  const matched = peers.filter((stu) =>
+    peerMatchesDigitSource(String(stu.student_no || '').trim(), src, digitsInRaw, tokens2Plus, explicitNo),
+  );
+  return matched.length === 1 ? matched[0] : null;
+}
+
+function buildNameMatchWarnings(studentId, roster, assignedIds, rawSourceText, explicitNo = '') {
+  if (studentId === null || studentId === undefined) return { ambiguousDup: false, isDupSub: false, warnings: [] };
+  const stu = (roster || []).find((s) => s.id === studentId);
+  if (!stu) return { ambiguousDup: false, isDupSub: false, warnings: [] };
+  const warnings = [];
+  const name = String(stu.name || '').trim();
+  const peers = findSameNamePeers(name, roster);
+  const ambiguousDup = peers.length > 1 && !hasUniqueStudentNoMatch(peers, rawSourceText, explicitNo);
+  if (ambiguousDup) {
+    warnings.push(`同班重名（${name} 共 ${peers.length} 人），卷面未识出可区分的学号/座位号，请核对归属`);
+  }
+  const isDupSub = Boolean(assignedIds && assignedIds.has(studentId));
+  if (isDupSub) {
+    const sNo = String(stu.student_no || '').trim();
+    const label = sNo ? `${sNo} ${name}`.trim() : name;
+    warnings.push(`该生（${label}）在本场考试已有提交记录，疑似重复上传或同班重名，请核对`);
+  }
+  return { ambiguousDup, isDupSub, warnings };
+}
+
+function mergeNameWarnings(existingWarning, newNameWarnings) {
+  const kept = String(existingWarning || '')
+    .split(/\s*[；|]\s*/)
+    .map((p) => p.trim())
+    .filter((p) => p && !p.startsWith('同班重名（') && !p.startsWith('该生（'));
+  for (const w of newNameWarnings || []) {
+    const wc = String(w || '').trim();
+    if (wc && !kept.includes(wc)) kept.push(wc);
+  }
+  return kept.join('；');
+}
+
+function analyzeRosterAndSubmissions(roster, submissions) {
+  const dupNameMap = getDuplicateNameMap(roster);
+  const rosterById = new Map((roster || []).map((s) => [s.id, s]));
+  const subMap = new Map();
+  for (const sub of submissions || []) {
+    if (sub.student_id === null || sub.student_id === undefined) continue;
+    if (!subMap.has(sub.student_id)) subMap.set(sub.student_id, []);
+    subMap.get(sub.student_id).push(sub.id);
+  }
+  const dupSubGroups = [];
+  for (const [sid, subIds] of subMap.entries()) {
+    if (subIds.length <= 1) continue;
+    const stu = rosterById.get(sid);
+    const fb = submissions.find((s) => s.student_id === sid);
+    dupSubGroups.push({
+      student_id: sid,
+      student_no: stu?.student_no ?? fb?.student_no ?? '',
+      name: stu?.name ?? fb?.student_name ?? `#${sid}`,
+      subIds,
+    });
+  }
+  return { dupNameMap, subMap, dupSubGroups };
+}
+
+function getSubmissionDuplicateInfo(sub, roster, submissions, dupNameMap, subMap) {
+  const dMap = dupNameMap || getDuplicateNameMap(roster);
+  const sMap = subMap || analyzeRosterAndSubmissions(roster, submissions).subMap;
+  const peersMap = new Map();
+  const primaryName = String(sub.student_name || '').trim();
+  if (primaryName && dMap.has(primaryName)) {
+    for (const p of dMap.get(primaryName)) peersMap.set(p.id, p);
+  }
+  if (peersMap.size === 0) {
+    for (const c of sub.name_candidates || []) {
+      const cn = String(c.name || '').trim();
+      if (cn && dMap.has(cn)) {
+        for (const p of dMap.get(cn)) peersMap.set(p.id, p);
+        break;
+      }
+    }
+  }
+  const sameNamePeers = Array.from(peersMap.values());
+  const isDupName = sameNamePeers.length > 1;
+  const dupSubIds = sub.student_id !== null && sub.student_id !== undefined ? (sMap.get(sub.student_id) || []) : [];
+  const isDupSubmission = dupSubIds.length > 1;
+  const otherAssignedIds = new Set();
+  for (const other of submissions || []) {
+    if (other.id !== sub.id && other.student_id !== null && other.student_id !== undefined) {
+      otherAssignedIds.add(other.student_id);
+    }
+  }
+  return { isDupName, sameNamePeers, isDupSubmission, dupSubIds, otherAssignedIds };
+}
+
+function matchStudentToRoster(rawText, roster, assignedIds = new Set(), explicitNo = '', rawSourceText = null) {
   if (!roster || roster.length === 0) return { student_id: null, confidence: 0, candidates: [], needs_review: true };
+  const sourceForDigits = rawSourceText === null ? String(rawText || '') : String(rawSourceText || '');
   const cleaned = cleanTextForName(rawText);
-  const digitsInOcr = String(rawText || '').match(/\d{2,}/g) || [];
+  const digitsInOcr = sourceForDigits.match(/\d{2,}/g) || [];
+  const rawDigitsAny = sourceForDigits.match(/\d+/g) || [];
+  const expNo = String(explicitNo || '').trim();
   const hanInOcr = (cleaned.match(/[\u4e00-\u9fff]+/g) || []).join('');
+
+  const nameCounts = new Map();
+  for (const s of roster) {
+    const nm = String(s.name || '').trim();
+    if (nm) nameCounts.set(nm, (nameCounts.get(nm) || 0) + 1);
+  }
 
   const scored = [];
   for (const stu of roster) {
     const sName = String(stu.name || '').trim();
     const sNo = String(stu.student_no || '').trim();
+    const isDupNameStu = (nameCounts.get(sName) || 0) > 1;
     let score = 0;
-    if (!cleaned && digitsInOcr.length === 0) {
+    if (!cleaned && digitsInOcr.length === 0 && rawDigitsAny.length === 0) {
       scored.push({ score: 0, stu });
       continue;
     }
@@ -3203,6 +3432,24 @@ function matchStudentToRoster(rawText, roster, assignedIds = new Set()) {
       for (const d of digitsInOcr) {
         if (d === sNo) score = Math.max(score, 0.97);
         else if (d.length >= 2 && (sNo.endsWith(d) || d.endsWith(sNo))) score = Math.max(score, 0.78);
+      }
+    }
+    if (sNo && rawDigitsAny.length > 0 && /^\d+$/.test(sNo)) {
+      const sInt = parseInt(sNo, 10);
+      if (rawDigitsAny.some((d) => /^\d+$/.test(d) && parseInt(d, 10) === sInt)) score = Math.max(score, 0.97);
+    }
+    if (sNo && expNo && (!isDupNameStu || rawDigitsAny.length > 0)) {
+      const expSupported =
+        (rawDigitsAny.length === 0 && !isDupNameStu) ||
+        sourceForDigits.includes(expNo) ||
+        rawDigitsAny.some(
+          (d) =>
+            d === expNo ||
+            (d.length >= 2 && (expNo.endsWith(d) || d.endsWith(expNo))) ||
+            (/^\d+$/.test(d) && /^\d+$/.test(expNo) && parseInt(d, 10) === parseInt(expNo, 10)),
+        );
+      if (expSupported && (expNo === sNo || (/^\d+$/.test(expNo) && /^\d+$/.test(sNo) && parseInt(expNo, 10) === parseInt(sNo, 10)))) {
+        score = Math.max(score, 0.97);
       }
     }
     if (sName && hanInOcr) {
@@ -3219,29 +3466,92 @@ function matchStudentToRoster(rawText, roster, assignedIds = new Set()) {
   }
 
   scored.sort((a, b) => b.score - a.score);
-  const candidates = scored
-    .filter((item) => item.score >= 0.2)
-    .slice(0, 3)
-    .map((item) => ({
-      student_id: item.stu.id,
-      student_no: item.stu.student_no || '',
-      name: item.stu.name,
-      confidence: Number(item.score.toFixed(3)),
-    }));
-
   if (scored.length === 0 || scored[0].score < 0.4) {
+    const candidates = scored
+      .filter((item) => item.score >= 0.2)
+      .slice(0, 3)
+      .map((item) => ({
+        student_id: item.stu.id,
+        student_no: item.stu.student_no || '',
+        name: item.stu.name,
+        confidence: Number(item.score.toFixed(3)),
+      }));
     return { student_id: null, confidence: scored[0] ? Number(scored[0].score.toFixed(3)) : 0, candidates, needs_review: true };
   }
-  const best = scored[0].stu;
-  const bestConf = Number(scored[0].score.toFixed(3));
-  const secondConf = scored.length > 1 ? scored[1].score : 0;
-  const needsReview = bestConf < 0.76 || (bestConf - secondConf < 0.12 && secondConf >= 0.6) || assignedIds.has(best.id);
+
+  let best = scored[0].stu;
+  let bestConf = Number(scored[0].score.toFixed(3));
+  const bestName = String(best.name || '').trim();
+  const peers = findSameNamePeers(bestName, roster);
+  let ambiguousDupName = false;
+  let uniquePeer = null;
+
+  if (peers.length > 1) {
+    uniquePeer = hasUniqueStudentNoMatch(peers, sourceForDigits, expNo);
+    if (uniquePeer) {
+      best = uniquePeer;
+      const rawConf = Math.max(bestConf, 0.97);
+      bestConf = Number((assignedIds.has(best.id) ? rawConf * 0.85 : Math.min(1, rawConf)).toFixed(3));
+    } else {
+      ambiguousDupName = true;
+    }
+  }
+
+  const scoreById = new Map(scored.map((item) => [item.stu.id, Number(item.score.toFixed(3))]));
+  let candidates;
+  if (peers.length > 1) {
+    const peerIds = new Set(peers.map((p) => p.id));
+    const peerItems = peers
+      .map((p) => ({
+        student_id: p.id,
+        student_no: p.student_no || '',
+        name: p.name,
+        confidence: p.id === best.id ? bestConf : (scoreById.get(p.id) ?? bestConf),
+      }))
+      .sort((a, b) => (a.student_id === best.id ? -1 : b.student_id === best.id ? 1 : b.confidence - a.confidence));
+    const otherItems = scored
+      .filter((item) => !peerIds.has(item.stu.id) && item.score >= 0.2)
+      .slice(0, 3)
+      .map((item) => ({
+        student_id: item.stu.id,
+        student_no: item.stu.student_no || '',
+        name: item.stu.name,
+        confidence: Number(item.score.toFixed(3)),
+      }));
+    candidates = [...peerItems, ...otherItems].slice(0, Math.max(3, peerItems.length));
+  } else {
+    candidates = scored
+      .filter((item) => item.score >= 0.2)
+      .slice(0, 3)
+      .map((item) => ({
+        student_id: item.stu.id,
+        student_no: item.stu.student_no || '',
+        name: item.stu.name,
+        confidence: Number(item.score.toFixed(3)),
+      }));
+  }
+
+  let secondConf = 0;
+  if (uniquePeer) {
+    const peerIds = new Set(peers.map((p) => p.id));
+    const nonPeer = scored.find((item) => !peerIds.has(item.stu.id));
+    secondConf = nonPeer ? nonPeer.score : 0;
+  } else {
+    const other = scored.find((item) => item.stu.id !== best.id);
+    secondConf = other ? other.score : 0;
+  }
+
+  const needsReview =
+    bestConf < 0.76 ||
+    (bestConf - secondConf < 0.12 && secondConf >= 0.6) ||
+    assignedIds.has(best.id) ||
+    ambiguousDupName;
   return { student_id: best.id, confidence: bestConf, candidates, needs_review: needsReview };
 }
 
 // ==================== VISION AI DUAL-ENGINE ====================
 function extractJsonObject(text) {
-  let raw = String(text || '').trim();
+  let raw = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   const fence = raw.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/i);
   if (fence) {
     raw = fence[1].trim();
@@ -3260,7 +3570,7 @@ async function callVisionModelJson(canvas, prompt, settings, timeoutMs = 45000) 
   const provider = settings.ai_provider || 'disabled';
   const apiKey = (settings.ai_api_key || '').trim();
   const baseUrl = (settings.ai_base_url || '').trim().replace(/\/+$/, '');
-  const model = (settings.ai_model || '').trim() || 'gemini-2.5-flash';
+  const model = (settings.ai_model || '').trim() || 'gemini-3.5-flash-lite';
 
   if (provider === 'disabled') throw new Error('未启用视觉大模型');
   if (!apiKey) throw new Error('未配置 API Key');
@@ -3298,30 +3608,51 @@ async function callVisionModelJson(canvas, prompt, settings, timeoutMs = 45000) 
     if (provider === 'openai_compatible') {
       if (!baseUrl) throw new Error('OpenAI 兼容接口需要填写 Base URL');
       const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
-      const resp = await fetch(url, {
+      const headers = {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      };
+      const payload = {
+        model,
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt },
+              { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${b64}` } },
+            ],
+          },
+        ],
+      };
+      let resp = await fetch(url, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
+        headers,
         signal: controller.signal,
-        body: JSON.stringify({
-          model,
-          temperature: 0.1,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: prompt },
-                { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${b64}` } },
-              ],
-            },
-          ],
-        }),
+        body: JSON.stringify(payload),
       });
+      if ((resp.status === 400 || resp.status === 422) && payload.response_format) {
+        const errTxt = await resp.text();
+        const retryPayload = { ...payload };
+        delete retryPayload.response_format;
+        if (/temperature/i.test(errTxt)) delete retryPayload.temperature;
+        resp = await fetch(url, {
+          method: 'POST',
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify(retryPayload),
+        });
+      }
       if (!resp.ok) {
         const txt = await resp.text();
-        throw new Error(`接口请求失败 (${resp.status}): ${txt.slice(0, 260)}`);
+        let errMsg = `接口请求失败 (${resp.status}): ${txt.slice(0, 260)}`;
+        if (url.includes('volces.com')) {
+          errMsg += '（提示：火山方舟请确认已开通对应视觉模型，或将模型名称改为方舟控制台的接入点 ID ep-xxxx）';
+        } else if (url.includes('dashscope.aliyuncs.com') && (resp.status === 401 || resp.status === 403)) {
+          errMsg += '（提示：请检查阿里云百炼 API Key 及对应视觉模型是否已开通）';
+        }
+        throw new Error(errMsg);
       }
       const data = await resp.json();
       const content = data?.choices?.[0]?.message?.content;
@@ -3379,30 +3710,18 @@ async function testAiConnection(settings) {
   }
 }
 
-async function aiRecognizeStudent(nameCropCanvas, roster, assignedIds, settings) {
-  if (!nameCropCanvas) return { student_id: null, confidence: 0, raw_text: '', candidates: [], needs_review: true };
-  const rosterLines = (roster || []).slice(0, 120).map((s) => `${s.student_no || '-'} ${s.name}`);
-  const rosterText = rosterLines.length ? rosterLines.join('\n') : '(暂无花名册)';
-  const prompt =
-    '你是一位正在批阅试卷的阅卷老师助手。请仔细辨认图中手写的学生姓名、座位号或学号/准考证号，' +
-    '并对照下方班级花名册找出最匹配的学生。\n' +
-    `班级花名册：\n${rosterText}\n\n` +
-    '请严格返回 JSON 对象（不要有多余解释）：\n' +
-    '{"raw_text": "图中手写识别原文", "student_name": "匹配到的花名册姓名或空字符串", "student_no": "匹配到的学号或空字符串", "confidence": 0.95}';
-
-  const { parsed } = await callVisionModelJson(nameCropCanvas, prompt, settings);
-  const rawText = String(parsed.raw_text || '').trim();
-  const aiName = String(parsed.student_name || '').trim();
-  const aiNo = String(parsed.student_no || '').trim();
-  const aiConf = Number(parsed.confidence) || 0;
-
-  const combined = [aiName, aiNo, rawText].filter(Boolean).join(' ');
-  const matched = matchStudentToRoster(combined, roster, assignedIds);
+function resolveAiStudentMatch(rawText, aiName, aiNo, aiConf, roster, assignedIds) {
+  const combined = [aiName, rawText].filter(Boolean).join(' ');
+  if (!combined) return { student_id: null, confidence: 0, raw_text: '', candidates: [], needs_review: true };
+  const rawSource = rawText || '';
+  const matched = matchStudentToRoster(combined, roster, assignedIds, aiNo, rawSource);
   if (matched.student_id !== null && aiName) {
     const stu = roster.find((s) => s.id === matched.student_id);
-    if (stu && stu.name === aiName && aiConf >= 0.75) {
+    if (stu && String(stu.name || '').trim() === aiName && aiConf >= 0.75) {
       const finalConf = Number(Math.max(matched.confidence, Math.min(0.99, aiConf)).toFixed(3));
-      const needsReview = assignedIds.has(matched.student_id) || finalConf < 0.78;
+      const peers = findSameNamePeers(aiName, roster);
+      const ambiguousDup = peers.length > 1 && !hasUniqueStudentNoMatch(peers, rawSource, aiNo);
+      const needsReview = ambiguousDup || assignedIds.has(matched.student_id) || finalConf < 0.78;
       if (matched.candidates.length > 0) matched.candidates[0].confidence = finalConf;
       return {
         student_id: matched.student_id,
@@ -3420,6 +3739,33 @@ async function aiRecognizeStudent(nameCropCanvas, roster, assignedIds, settings)
     candidates: matched.candidates,
     needs_review: matched.needs_review,
   };
+}
+
+async function aiRecognizeStudent(nameCropCanvas, roster, assignedIds, settings) {
+  if (!nameCropCanvas) return { student_id: null, confidence: 0, raw_text: '', candidates: [], needs_review: true };
+  const rosterLines = (roster || []).slice(0, 120).map((s) => `${s.student_no || '-'} ${s.name}`);
+  const rosterText = rosterLines.length ? rosterLines.join('\n') : '(暂无花名册)';
+  const dupNames = Array.from(getDuplicateNameMap(roster).keys());
+  const dupHint = dupNames.length
+    ? `\n特别注意：班级花名册存在同班重名（${dupNames.slice(0, 10).join('、')}），若图中未写学号/座位号请务必将 student_no 留空，切勿猜测。`
+    : '';
+  const prompt =
+    '你是一位正在批阅试卷的阅卷老师助手。请仔细辨认图中手写的学生姓名、座位号或学号/准考证号，' +
+    '并对照下方班级花名册找出最匹配的学生。\n' +
+    `班级花名册：\n${rosterText}${dupHint}\n\n` +
+    '请严格返回 JSON 对象（不要有多余解释）：\n' +
+    '{"raw_text": "图中真实看到的手写姓名、学号或座位号原文（原样抄录，未写则空字符串）", ' +
+    '"student_name": "匹配到的花名册姓名或空字符串", ' +
+    '"student_no": "仅填写图中真实写出的学号/座位号；未写则必须留空，禁止从花名册猜测补填", ' +
+    '"confidence": 0.95}';
+
+  const { parsed } = await callVisionModelJson(nameCropCanvas, prompt, settings);
+  const rawText = String(parsed.raw_text || '').trim();
+  const aiName = String(parsed.student_name || '').trim();
+  const aiNo = String(parsed.student_no || '').trim();
+  const aiConf = Number(parsed.confidence) || 0;
+
+  return resolveAiStudentMatch(rawText, aiName, aiNo, aiConf, roster, assignedIds);
 }
 
 async function aiVerifyQuestions(alignedCanvas, blocks, targetQSet, settings) {
@@ -3557,17 +3903,72 @@ function applyAiBubbleResults(answers, aiAnswers, mode, multiPartialCredit = tru
 }
 
 // ==================== HOMEWORK / WORKBOOK AI DIRECT GRADING ====================
-function normalizeHomeworkBbox(rawBbox) {
+function usesXyxyBoxFormat(settings) {
+  const prov = String(settings?.ai_provider || '').trim().toLowerCase();
+  const model = String(settings?.ai_model || '').trim().toLowerCase();
+  if (prov === 'gemini' || model.includes('gemini')) return false;
+  return true;
+}
+
+function normalizeHomeworkBbox(rawBbox, imgW = 0, imgH = 0) {
   if (!Array.isArray(rawBbox) || rawBbox.length !== 4) return [];
   let vals = rawBbox.map((v) => Number(v));
   if (vals.some((v) => !Number.isFinite(v) || v < 0)) return [];
-  if (vals.some((v) => v > 1.0)) vals = vals.map((v) => v / 1000.0);
+  if (vals.some((v) => v > 1000.0) && imgW > 0 && imgH > 0) {
+    vals = [vals[0] / imgW, vals[1] / imgH, vals[2] / imgW, vals[3] / imgH];
+  } else if (vals.some((v) => v > 1.0)) {
+    vals = vals.map((v) => v / 1000.0);
+  }
   const x = Math.max(0, Math.min(0.98, vals[0]));
   const y = Math.max(0, Math.min(0.98, vals[1]));
   const w = Math.max(0, Math.min(1.0 - x, vals[2]));
   const h = Math.max(0, Math.min(1.0 - y, vals[3]));
-  if (w < 0.01 || h < 0.008) return [];
+  if (w < 0.008 || h < 0.008 || (w > 0.92 && h > 0.85)) return [];
   return [Number(x.toFixed(4)), Number(y.toFixed(4)), Number(w.toFixed(4)), Number(h.toFixed(4))];
+}
+
+function parseBox2d(rawBox, order = 'yxyx', imgW = 0, imgH = 0) {
+  if (!Array.isArray(rawBox) || rawBox.length !== 4) return [];
+  let vals = rawBox.map((v) => Number(v));
+  if (vals.some((v) => !Number.isFinite(v) || v < 0)) return [];
+  if (vals.some((v) => v > 1000.0) && imgW > 0 && imgH > 0) {
+    vals = order === 'xyxy'
+      ? [vals[0] / imgW, vals[1] / imgH, vals[2] / imgW, vals[3] / imgH]
+      : [vals[0] / imgH, vals[1] / imgW, vals[2] / imgH, vals[3] / imgW];
+  } else if (vals.some((v) => v > 1.0)) {
+    vals = vals.map((v) => v / 1000.0);
+  }
+  let ymin;
+  let xmin;
+  let ymax;
+  let xmax;
+  if (order === 'xyxy') {
+    [xmin, ymin, xmax, ymax] = vals;
+  } else {
+    [ymin, xmin, ymax, xmax] = vals;
+  }
+  if (ymin > ymax) [ymin, ymax] = [ymax, ymin];
+  if (xmin > xmax) [xmin, xmax] = [xmax, xmin];
+  xmin = Math.max(0, Math.min(0.99, xmin));
+  ymin = Math.max(0, Math.min(0.99, ymin));
+  xmax = Math.max(0, Math.min(1.0, xmax));
+  ymax = Math.max(0, Math.min(1.0, ymax));
+  const w = xmax - xmin;
+  const h = ymax - ymin;
+  if (w < 0.008 || h < 0.008 || (w > 0.92 && h > 0.85)) return [];
+  return [Number(xmin.toFixed(4)), Number(ymin.toFixed(4)), Number(w.toFixed(4)), Number(h.toFixed(4))];
+}
+
+function extractHomeworkItemBbox(aiItem, defaultOrder = 'yxyx', imgW = 0, imgH = 0) {
+  if (aiItem && 'bbox_2d' in aiItem) {
+    const parsed = parseBox2d(aiItem.bbox_2d, 'xyxy', imgW, imgH);
+    if (parsed.length === 4) return parsed;
+  }
+  if (aiItem && 'box_2d' in aiItem) {
+    const parsed = parseBox2d(aiItem.box_2d, defaultOrder, imgW, imgH);
+    if (parsed.length === 4) return parsed;
+  }
+  return normalizeHomeworkBbox(aiItem?.bbox, imgW, imgH);
 }
 
 function parseHomeworkAnswerText(rawText, defaultScore = 2) {
@@ -3646,26 +4047,13 @@ async function aiExtractAnswerKey(canvas, settings) {
     });
 }
 
-function normalizeHomeworkAiResponse(parsed, answerKey, roster, assignedIds, multiPartialCredit = true) {
+function normalizeHomeworkAiResponse(parsed, answerKey, roster, assignedIds, multiPartialCredit = true, boxOrder = 'yxyx', imgW = 0, imgH = 0) {
   const sRaw = String(parsed.student_raw_text || '').trim();
   const sName = String(parsed.student_name || '').trim();
   const sNo = String(parsed.student_no || '').trim();
   const sConf = Number(parsed.student_confidence) || 0;
-  const combinedStu = [sName, sNo, sRaw].filter(Boolean).join(' ');
 
-  let matchedStu = { student_id: null, confidence: 0, candidates: [], needs_review: true };
-  if (combinedStu) {
-    matchedStu = matchStudentToRoster(combinedStu, roster, assignedIds);
-    if (matchedStu.student_id !== null && sName) {
-      const stu = roster.find((r) => r.id === matchedStu.student_id);
-      if (stu && stu.name === sName && sConf >= 0.75) {
-        const finalConf = Number(Math.max(matchedStu.confidence, Math.min(0.99, sConf)).toFixed(3));
-        matchedStu.confidence = finalConf;
-        matchedStu.needs_review = assignedIds.has(matchedStu.student_id) || finalConf < 0.78;
-        if (matchedStu.candidates.length > 0) matchedStu.candidates[0].confidence = finalConf;
-      }
-    }
-  }
+  const matchedStu = resolveAiStudentMatch(sRaw, sName, sNo, sConf, roster, assignedIds);
 
   const rawResults = Array.isArray(parsed.results) ? parsed.results : [];
   const aiByQ = new Map();
@@ -3706,7 +4094,7 @@ function normalizeHomeworkAiResponse(parsed, answerKey, roster, assignedIds, mul
     }
     const conf = Number(Math.max(0, Math.min(1, Number(aiItem.confidence ?? 0.85) || 0)).toFixed(3));
     const aiComment = String(aiItem.comment || '').trim();
-    const bbox = normalizeHomeworkBbox(aiItem.bbox);
+    const bbox = extractHomeworkItemBbox(aiItem, boxOrder, imgW, imgH);
     const aiNeedsRev = Boolean(aiItem.needs_review);
 
     let isCorrect = false;
@@ -3740,7 +4128,7 @@ function normalizeHomeworkAiResponse(parsed, answerKey, roster, assignedIds, mul
     answers,
     student_id: matchedStu.student_id,
     match_conf: matchedStu.confidence,
-    ocr_raw_text: sRaw || combinedStu,
+    ocr_raw_text: matchedStu.raw_text || sRaw,
     candidates: matchedStu.candidates,
     name_needs_review: matchedStu.needs_review,
   };
@@ -3765,31 +4153,102 @@ async function aiGradeHomeworkPage(studentCanvas, exam, roster, assignedIds, set
     keySection = '老师未提前预设标准答案：请先识别图中印制的所有题目（选择题/填空题/主观简答题），结合题目内容给出标准答案并按选择题2分、填空2分、简答4分逐题判分。';
   }
 
+  const imgW = studentCanvas.width || 0;
+  const imgH = studentCanvas.height || 0;
+  const useXyxy = usesXyxyBoxFormat(settings);
+  const boxOrder = useXyxy ? 'xyxy' : 'yxyx';
+  const boxPromptRule = useXyxy
+    ? '6. 请为每道题输出定位坐标 bbox_2d: [xmin, ymin, xmax, ymax]（四个 0~1000 的整数，横坐标在前、纵坐标在后，依次为左、上、右、下边界）：\n'
+    : '6. 请为每道题输出 Gemini 原生定位坐标 box_2d: [ymin, xmin, ymax, xmax]（四个 0~1000 的整数，分别代表上、左、下、右边界）：\n';
+  const boxExample = useXyxy ? '"bbox_2d": [250, 135, 310, 185]' : '"box_2d": [135, 250, 185, 310]';
+
   const subjHint = exam.subject ? `学科：${exam.subject}。` : '';
+  const dupNames = Array.from(getDuplicateNameMap(roster).keys());
+  const dupHint = dupNames.length
+    ? `\n特别注意：班级花名册存在同班重名（${dupNames.slice(0, 10).join('、')}），若图中未写学号/座位号请务必将 student_no 留空，切勿猜测。`
+    : '';
   const prompt =
     `你是一位经验丰富且严谨的阅卷老师助手。${subjHint}请仔细批阅图中的学生练习册/手写试卷照片。\n\n` +
     `${keySection}\n\n` +
-    `班级花名册（若图中有手写姓名/学号请匹配）：\n${rosterText}\n\n` +
+    `班级花名册（若图中有手写姓名/学号请匹配）：\n${rosterText}${dupHint}\n\n` +
     '批阅核心要求：\n' +
     '1. 忽略印刷下划线以及学生在题干文字上做的阅读划重点下划线；\n' +
     '2. 精准识别**涂改/划改**（如把原写的 B 划掉再在旁边写 A）：只取最终保留未划掉的答案，并在 comment 说明“检测到划改”；\n' +
     '3. 若手写字迹极度潦草或模棱两可（如 D 与 B 难以辨认），请将 confidence 设为低于 0.75 并设 needs_review 为 true，提醒老师人工复核；\n' +
     '4. 选择题(choice)：student_answer 只填最终大写字母（如 "A" 或多选 "AC"，未写填 ""）；\n' +
     '5. 填空/主观简答题(blank/subjective)：忠实转录学生作答要点，并严格对照标准答案和评分要点按采分点给分（0 到 满分 之间），在 comment 简洁说明得分/扣分原因；\n' +
-    '6. 请为每道题尽量给出学生作答区域在全图中的归一化边界框 bbox: [x, y, w, h]（四个 0~1 之间小数，分别表示左上角 x、y 与宽高）。\n\n' +
+    boxPromptRule +
+    '   - 选择题必须紧贴括号 ( ) 内的手写字母本身（不要框入上方印刷题干文字或下方选项）；\n' +
+    '   - 填空题紧贴横线上的手写填写内容；简答题框住学生的手写作答段落。\n\n' +
     '请严格返回 JSON 对象（不要输出额外文字）：\n' +
     '{\n' +
-    '  "student_raw_text": "图中手写姓名或学号，未写则空字符串",\n' +
+    '  "student_raw_text": "图中真实看到的手写姓名、学号或座位号原文（原样抄录，未写则空字符串）",\n' +
     '  "student_name": "匹配到的花名册姓名或空字符串",\n' +
-    '  "student_no": "匹配到的学号或空字符串",\n' +
+    '  "student_no": "仅填写图中真实写出的学号/座位号；未写则必须留空，禁止从花名册猜测补填",\n' +
     '  "student_confidence": 0.9,\n' +
     '  "results": [\n' +
-    '    {"question_no": 1, "question_label": "1", "question_type": "choice", "student_answer": "A", "standard_answer": "A", "max_score": 2, "earned_score": 2, "confidence": 0.92, "needs_review": false, "comment": "检测到划改后选A", "bbox": [0.25, 0.14, 0.12, 0.05]}\n' +
+    `    {"question_no": 1, "question_label": "1", "question_type": "choice", "student_answer": "A", "standard_answer": "A", "max_score": 2, "earned_score": 2, "confidence": 0.92, "needs_review": false, "comment": "检测到划改后选A", ${boxExample}}\n` +
     '  ]\n' +
     '}';
 
   const { parsed } = await callVisionModelJson(studentCanvas, prompt, settings, 75000);
-  return normalizeHomeworkAiResponse(parsed, answerKey, roster, assignedIds, settings.multi_partial_credit !== false);
+  const hwRes = normalizeHomeworkAiResponse(parsed, answerKey, roster, assignedIds, settings.multi_partial_credit !== false, boxOrder, imgW, imgH);
+  if (settings.homework_refine_bbox !== false && hwRes.answers.length > 0) {
+    try {
+      const refined = await aiRefineHomeworkBoxes(studentCanvas, hwRes.answers, settings);
+      if (refined && Object.keys(refined).length > 0) {
+        for (const a of hwRes.answers) {
+          if (refined[a.question_no]) a.bbox = refined[a.question_no];
+        }
+      }
+    } catch (_) {
+      // Keep Pass 1 boxes if Pass 2 times out or fails
+    }
+  }
+  return hwRes;
+}
+
+async function aiRefineHomeworkBoxes(studentCanvas, answers, settings) {
+  if (!answers || answers.length === 0) return {};
+  const imgW = studentCanvas.width || 0;
+  const imgH = studentCanvas.height || 0;
+  const useXyxy = usesXyxyBoxFormat(settings);
+  const boxOrder = useXyxy ? 'xyxy' : 'yxyx';
+  const coordDesc = useXyxy
+    ? 'bbox_2d: [xmin, ymin, xmax, ymax]（0~1000 整数，横坐标在前、纵坐标在后，依次为左、上、右、下）'
+    : 'box_2d: [ymin, xmin, ymax, xmax]（0~1000 整数，纵坐标在前、横坐标在后）';
+  const boxEx = useXyxy ? '{"question_no": 1, "bbox_2d": [265, 142, 305, 188]}' : '{"question_no": 1, "box_2d": [142, 265, 188, 305]}';
+
+  const lines = answers.map((a) => {
+    const lbl = a.question_label || String(a.question_no);
+    const qType = a.question_type || 'choice';
+    const ansHint = a.selected || '(空)';
+    if (qType === 'choice') return `- question_no=${a.question_no}: 定位 第${lbl}题题干末尾括号 ( ) 内的手写字母「${ansHint}」`;
+    if (qType === 'blank') return `- question_no=${a.question_no}: 定位 第${lbl}题填空横线上的手写内容「${ansHint.slice(0, 20)}」`;
+    return `- question_no=${a.question_no}: 定位 第${lbl}题学生手写作答区域「${ansHint.slice(0, 20)}」`;
+  });
+
+  const prompt =
+    '你是一个高精度的试卷手写答案目标检测器。本次任务**不需要判分**，只做空间位置精确定位。\n' +
+    `请找出图中以下每道题学生手写答案的紧贴边界框 ${coordDesc}：\n` +
+    lines.join('\n') +
+    '\n\n定位严格规范：\n' +
+    '1. 选择题必须**只框住括号 ( ) 里面手写字母本身**（宽约 30~60，高约 28~55），切勿框入上一行印刷字或下方 A/B/C/D 选项；\n' +
+    '2. 若学生把原答案划掉并在旁边重写（划改），只框住最终保留的有效手写答案；\n' +
+    '3. 若某题完全未作答找不到手写字迹，请框住该题对应的空白括号 ( ) 或答题横线位置。\n\n' +
+    `请严格返回 JSON 对象：{"boxes": [${boxEx}]}`;
+
+  const { parsed } = await callVisionModelJson(studentCanvas, prompt, settings, 45000);
+  const rawBoxes = Array.isArray(parsed.boxes) ? parsed.boxes : [];
+  const refined = {};
+  for (const entry of rawBoxes) {
+    if (!entry || typeof entry !== 'object') continue;
+    const qNo = Number(entry.question_no);
+    if (!Number.isFinite(qNo)) continue;
+    const box = extractHomeworkItemBbox(entry, boxOrder, imgW, imgH);
+    if (box.length === 4) refined[qNo] = box;
+  }
+  return refined;
 }
 
 // ==================== GRADING PIPELINE ORCHESTRATOR ====================
@@ -3819,6 +4278,7 @@ async function processSingleSheetCanvas(session, exam, roster, existingSubmissio
     const sum = summarizeSubmissionAnswers(hw.answers);
     const needsReviewCount = sum.bubble_review_count + (hw.name_needs_review ? 1 : 0);
     const subStatus = needsReviewCount > 0 ? 'needs_review' : 'graded';
+    const { warnings: hwNameWarnings } = buildNameMatchWarnings(hw.student_id, roster, assignedIds, hw.ocr_raw_text);
     const annotatedCanvas = renderAnnotatedHomeworkCanvas(
       studentCanvas,
       hw.answers,
@@ -3858,7 +4318,7 @@ async function processSingleSheetCanvas(session, exam, roster, existingSubmissio
       answers: hw.answers,
       needs_review_count: needsReviewCount,
       status: subStatus,
-      warning_message: '',
+      warning_message: hwNameWarnings.join('；'),
       created_at: now,
       updated_at: now,
     };
@@ -3918,6 +4378,11 @@ async function processSingleSheetCanvas(session, exam, roster, existingSubmissio
     }
   } else {
     warnings.push('模板未框选姓名/学号区，请手动选择学生归属。');
+  }
+
+  const { warnings: omrNameWarnings } = buildNameMatchWarnings(studentId, roster, assignedIds, ocrRawText);
+  for (const w of omrNameWarnings) {
+    if (!warnings.includes(w)) warnings.push(w);
   }
 
   if (aiEnabled && alignOk && (exam.blocks || []).length > 0) {
@@ -4084,8 +4549,19 @@ async function updateSubmissionOverride(sub, exam, roster, patch, multiPartialCr
   const ansOverrides = patch.answers || {};
   const scOverrides = patch.score_overrides || {};
   const cmOverrides = patch.comment_overrides || {};
+  const bxOverrides = patch.bbox_overrides || {};
   for (const a of answers) {
     const qNo = a.question_no;
+    if (qNo in bxOverrides) {
+      const rb = bxOverrides[qNo];
+      if (Array.isArray(rb) && rb.length === 4) {
+        const bx = Math.max(0, Math.min(0.98, Number(rb[0]) || 0));
+        const by = Math.max(0, Math.min(0.98, Number(rb[1]) || 0));
+        const bw = Math.max(0.01, Math.min(1.0 - bx, Number(rb[2]) || 0.05));
+        const bh = Math.max(0.01, Math.min(1.0 - by, Number(rb[3]) || 0.04));
+        a.bbox = [Number(bx.toFixed(4)), Number(by.toFixed(4)), Number(bw.toFixed(4)), Number(bh.toFixed(4))];
+      }
+    }
     if ((qNo in ansOverrides) || (qNo in scOverrides) || (qNo in cmOverrides)) {
       if (qNo in ansOverrides) {
         a.selected = a.question_type && a.question_type !== 'choice'
@@ -4124,12 +4600,27 @@ async function updateSubmissionOverride(sub, exam, roster, patch, multiPartialCr
     ? renderAnnotatedHomeworkCanvas(alignedCanvas, answers, stuLabel, sum.score, sum.max_score, sum.correct_count, sum.total_questions)
     : renderAnnotatedSheetCanvas(alignedCanvas, exam.blocks || [], answers, stuLabel, sum.score, sum.max_score, sum.correct_count, sum.total_questions);
 
+  let nextWarningMessage = String(sub.warning_message || '');
+  if ('student_id' in patch || patch.confirm_name) {
+    const newMsgs = [];
+    if (studentId !== null && studentId !== undefined) {
+      const allSubs = await DB.listSubmissions(sub.session_id);
+      const hasOther = allSubs.some((o) => o.id !== sub.id && o.student_id === studentId);
+      if (hasOther) {
+        const dupLabel = studentNo ? `${studentNo} ${studentName}`.trim() : (studentName || `#${studentId}`);
+        newMsgs.push(`该生（${dupLabel}）在本场考试已有提交记录，疑似重复上传或同班重名，请核对`);
+      }
+    }
+    nextWarningMessage = mergeNameWarnings(nextWarningMessage, newMsgs);
+  }
+
   const updated = {
     ...sub,
     student_id: studentId,
     student_name: studentName,
     student_no: studentNo,
     name_needs_review: nameNeedsReview,
+    warning_message: nextWarningMessage,
     annotated_image_url: canvasToDataUrl(annotatedCanvas, 0.90),
     score: sum.score,
     max_score: sum.max_score,
@@ -4146,14 +4637,20 @@ async function updateSubmissionOverride(sub, exam, roster, patch, multiPartialCr
 
 async function reverifySubmissionWithAi(sub, exam, roster, settings, mode = 'full_cross_check') {
   const alignedCanvas = await dataUrlToCanvas(sub.aligned_image_url || sub.raw_image_url);
+  const allSubs = await DB.listSubmissions(sub.session_id);
+  const assignedIds = new Set(allSubs.filter((o) => o.id !== sub.id && o.student_id !== null && o.student_id !== undefined).map((o) => o.student_id));
   if (exam.exam_mode === 'homework_ai') {
-    const hw = await aiGradeHomeworkPage(alignedCanvas, exam, roster, new Set(), settings);
+    const hw = await aiGradeHomeworkPage(alignedCanvas, exam, roster, assignedIds, settings);
     const sid = sub.student_id ?? hw.student_id;
     const stu = roster.find((r) => r.id === sid);
     const stuLabel = stu ? `${stu.student_no ? stu.student_no + ' ' : ''}${stu.name}` : '未匹配学生';
     const sum = summarizeSubmissionAnswers(hw.answers);
     const nameNeedsRev = sub.student_id !== null ? sub.name_needs_review : hw.name_needs_review;
     const needsReviewCount = sum.bubble_review_count + (nameNeedsRev ? 1 : 0);
+    const ocrRaw = sub.student_id !== null ? (sub.ocr_raw_text || hw.ocr_raw_text) : hw.ocr_raw_text;
+    const { ambiguousDup, warnings: nameWarns } = buildNameMatchWarnings(sid, roster, assignedIds, ocrRaw);
+    const filteredWarns = (!nameNeedsRev && ambiguousDup) ? nameWarns.filter((w) => !w.startsWith('同班重名（')) : nameWarns;
+    const nextWarning = mergeNameWarnings(sub.warning_message, filteredWarns);
     const annotatedCanvas = renderAnnotatedHomeworkCanvas(
       alignedCanvas, hw.answers, stuLabel, sum.score, sum.max_score, sum.correct_count, sum.total_questions,
     );
@@ -4170,6 +4667,7 @@ async function reverifySubmissionWithAi(sub, exam, roster, settings, mode = 'ful
       student_name: stu ? stu.name : sub.student_name,
       student_no: stu ? stu.student_no : sub.student_no,
       name_needs_review: nameNeedsRev,
+      warning_message: nextWarning,
       answers: hw.answers,
       annotated_image_url: canvasToDataUrl(annotatedCanvas, 0.90),
       question_crops: qCrops,
@@ -4214,8 +4712,13 @@ async function reverifySubmissionWithAi(sub, exam, roster, settings, mode = 'ful
     }
   }
 
+  const { ambiguousDup, warnings: omrNameWarns } = buildNameMatchWarnings(sub.student_id, roster, assignedIds, sub.ocr_raw_text || '');
+  const filteredOmrWarns = (!sub.name_needs_review && ambiguousDup) ? omrNameWarns.filter((w) => !w.startsWith('同班重名（')) : omrNameWarns;
+  const nextOmrWarning = mergeNameWarnings(sub.warning_message, filteredOmrWarns);
+
   const updated = {
     ...sub,
+    warning_message: nextOmrWarning,
     answers: nextAnswers,
     annotated_image_url: canvasToDataUrl(annotatedCanvas, 0.90),
     question_crops: qCrops,
@@ -4914,6 +5417,41 @@ const AppState = {
 };
 
 // ==================== NAVIGATION & TOPBAR ====================
+let aiBadgeState = { state: 'idle', label: 'AI · 待检测', title: '正在检测视觉大模型连接状态' };
+let lastAutoAiTestResult = null;
+
+async function runAutoAiCheck(overrideSettings = null) {
+  try {
+    const cfg = overrideSettings || (await DB.getSettings());
+    if (!cfg.ai_provider || cfg.ai_provider === 'disabled' || !String(cfg.ai_api_key || '').trim()) {
+      aiBadgeState = { state: 'disabled', label: 'AI · 纯本地模式', title: '点击前往设置启用 Gemini 或其他视觉大模型' };
+      lastAutoAiTestResult = null;
+      renderDepBadges();
+      return null;
+    }
+    aiBadgeState = { state: 'testing', label: `AI · 检测中`, title: `正在自动测试 ${cfg.ai_model} 连通性...` };
+    renderDepBadges();
+    const res = await testAiConnection(cfg);
+    lastAutoAiTestResult = res;
+    if (res.ok) {
+      aiBadgeState = { state: 'ok', label: `AI · 已就绪 (${res.latency_ms}ms)`, title: `${cfg.ai_model} 连接正常：${res.message}` };
+    } else {
+      aiBadgeState = { state: 'error', label: 'AI · 连接异常', title: res.message };
+    }
+    renderDepBadges();
+    const msgEl = document.getElementById('set-test-msg');
+    if (msgEl) {
+      msgEl.textContent = res.message;
+      msgEl.style.color = res.ok ? 'var(--primary)' : 'var(--red)';
+    }
+    return res;
+  } catch (err) {
+    aiBadgeState = { state: 'error', label: 'AI · 检测失败', title: err?.message || '自动测试异常' };
+    renderDepBadges();
+    return null;
+  }
+}
+
 function renderDepBadges() {
   const el = document.getElementById('dep-strip');
   if (!el) return;
@@ -4929,6 +5467,10 @@ function renderDepBadges() {
   }
   if (hasOffline) {
     html += `<button class="btn btn-xs" onclick="retryFailedDeps()">重试加载</button>`;
+  }
+  if (aiBadgeState.state !== 'idle') {
+    const pillCls = aiBadgeState.state === 'ok' ? 'ready' : aiBadgeState.state === 'testing' ? 'loading' : aiBadgeState.state === 'error' ? 'offline' : '';
+    html += `<button type="button" class="dep-pill ${pillCls}" style="cursor:pointer" onclick="navigate('settings')" title="${esc(aiBadgeState.title)}"><span class="dep-dot"></span>${esc(aiBadgeState.label)}</button>`;
   }
   el.innerHTML = html;
 }
@@ -5173,6 +5715,7 @@ async function renderClassesPage(root) {
   }
   const activeClass = classes.find((c) => c.id === AppState.activeClassId) || null;
   const students = activeClass ? await DB.listStudents(activeClass.id) : [];
+  const dupNameMap = getDuplicateNameMap(students);
 
   root.innerHTML = `
     <div class="stack">
@@ -5237,19 +5780,38 @@ async function renderClassesPage(root) {
                     <input id="stu-name" class="input" style="flex:1;min-width:140px" placeholder="学生姓名" required />
                     <button class="btn btn-dark" type="submit">+ 添加学生</button>
                   </form>
+                  ${dupNameMap.size > 0 ? `
+                    <div style="margin-bottom:12px;padding:10px 12px;border-radius:10px;border:1px solid var(--amber-border);background:var(--amber-soft);color:#92400e;font-size:12.5px">
+                      <div style="font-weight:700;margin-bottom:2px">⚠️ 检测到同班重名学生（${Array.from(dupNameMap.entries()).map(([nm, list]) => `${esc(nm)} ${list.length}人`).join('、')}）</div>
+                      <div>批阅时若卷面未写学号/座位号，系统会强制拦截并要求人工核对；建议为重名学生补全唯一学号以便自动区分。</div>
+                    </div>
+                  ` : ''}
                   ${students.length === 0
                     ? `<div style="padding:30px;text-align:center;color:var(--text-muted)">花名册为空，可通过上方粘贴或导入 Excel/CSV 名单。</div>`
                     : `<div class="table-wrap"><table>
-                        <thead><tr><th style="width:70px">序号</th><th style="width:160px">学号</th><th>姓名</th><th style="width:90px">操作</th></tr></thead>
+                        <thead><tr><th style="width:70px">序号</th><th style="width:190px">学号</th><th>姓名</th><th style="width:90px">操作</th></tr></thead>
                         <tbody>
-                          ${students.map((s, idx) => `
-                            <tr>
-                              <td>${idx + 1}</td>
-                              <td><code>${esc(s.student_no || '-')}</code></td>
-                              <td><strong>${esc(s.name)}</strong></td>
-                              <td><button class="btn btn-xs btn-danger-ghost" onclick="deleteStudentAction(${s.id})">移除</button></td>
-                            </tr>
-                          `).join('')}
+                          ${students.map((s, idx) => {
+                            const peers = dupNameMap.get(String(s.name || '').trim()) || [];
+                            const isDupName = peers.length > 1;
+                            const sNoClean = String(s.student_no || '').trim();
+                            const hasDupNo = isDupName && Boolean(sNoClean) && peers.filter((p) => String(p.student_no || '').trim() === sNoClean).length > 1;
+                            return `
+                              <tr>
+                                <td>${idx + 1}</td>
+                                <td>
+                                  <code>${esc(s.student_no || '-')}</code>
+                                  ${isDupName && !sNoClean ? '<span class="badge badge-red" style="margin-left:6px">缺学号</span>' : ''}
+                                  ${hasDupNo ? '<span class="badge badge-red" style="margin-left:6px">学号重复</span>' : ''}
+                                </td>
+                                <td>
+                                  <strong>${esc(s.name)}</strong>
+                                  ${isDupName ? `<span class="badge badge-amber" style="margin-left:6px">重名 (${peers.length}人)</span>` : ''}
+                                </td>
+                                <td><button class="btn btn-xs btn-danger-ghost" onclick="deleteStudentAction(${s.id})">移除</button></td>
+                              </tr>
+                            `;
+                          }).join('')}
                         </tbody>
                       </table></div>`
                   }
@@ -5288,7 +5850,10 @@ async function renderClassesPage(root) {
       if (!file) return;
       try {
         const count = await importStudentsFromFile(activeClass.id, file);
-        showToast(`成功导入 ${count} 名学生`, 'success');
+        const latest = await DB.listStudents(activeClass.id);
+        const dups = Array.from(getDuplicateNameMap(latest).keys());
+        const dupTip = dups.length ? `（检测到重名：${dups.slice(0, 5).join('、')}，建议补全学号）` : '';
+        showToast(`成功导入 ${count} 名学生${dupTip}`, dups.length ? 'info' : 'success');
         await renderCurrentView();
       } catch (err) {
         showToast('导入失败：' + err.message, 'error');
@@ -5377,7 +5942,10 @@ function openPasteStudentsModal(classId) {
     const rows = parseStudentsLines(document.getElementById('paste-stu-txt').value);
     for (const r of rows) await DB.addStudent(classId, r.student_no, r.name);
     closeModal();
-    showToast(`已导入 ${rows.length} 名学生`, 'success');
+    const latest = await DB.listStudents(classId);
+    const dups = Array.from(getDuplicateNameMap(latest).keys());
+    const dupTip = dups.length ? `（检测到重名：${dups.slice(0, 5).join('、')}，建议补全学号）` : '';
+    showToast(`已导入 ${rows.length} 名学生${dupTip}`, dups.length ? 'info' : 'success');
     await renderCurrentView();
   };
 }
@@ -6269,6 +6837,7 @@ async function renderSessionPage(root) {
   currentSessionCache = { session, exam, cls, roster, submissions, analytics, settings };
 
   const reviewSubsCount = submissions.filter((s) => s.status === 'needs_review').length;
+  const { dupSubGroups } = analyzeRosterAndSubmissions(roster, submissions);
 
   root.innerHTML = `
     <div class="stack">
@@ -6303,6 +6872,17 @@ async function renderSessionPage(root) {
           <div class="progress-track"><div id="sess-progress-bar" class="progress-fill" style="width:0%"></div></div>
         </div>
       </div>
+
+      ${dupSubGroups.length > 0 ? `
+        <div style="padding:10px 14px;border-radius:12px;border:1px solid var(--red-border);background:var(--red-soft);color:#7f1d1d;font-size:12.5px;display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+          <strong>⚠️ 检测到 ${dupSubGroups.length} 名学生存在重复提交：</strong>
+          ${dupSubGroups.map((grp) => `
+            <button class="btn btn-xs" style="background:#fff;border-color:var(--red-border);color:#991b1b" onclick="openSheetViewerModal(${grp.subIds[0]})">
+              ${grp.student_no ? esc(grp.student_no) + ' ' : ''}${esc(grp.name)}（${grp.subIds.length}份）
+            </button>
+          `).join('')}
+        </div>
+      ` : ''}
 
       <div class="tabs">
         <button class="tab-btn ${AppState.sessionTab === 'review' ? 'active' : ''}" onclick="switchSessionTab('review')">
@@ -6444,7 +7024,7 @@ function renderSessionTabContent() {
   if (AppState.sessionTab === 'review') {
     renderReviewQueueTab(body, exam, roster, submissions);
   } else if (AppState.sessionTab === 'all') {
-    renderAllSubmissionsTab(body, submissions);
+    renderAllSubmissionsTab(body, roster, submissions);
   } else if (AppState.sessionTab === 'missing') {
     renderMissingTab(body, analytics);
   } else {
@@ -6453,6 +7033,7 @@ function renderSessionTabContent() {
 }
 
 function renderReviewQueueTab(body, exam, roster, submissions) {
+  const { dupNameMap, subMap, dupSubGroups } = analyzeRosterAndSubmissions(roster, submissions);
   const alignFailed = submissions.filter((s) => s.alignment_status === 'failed');
   const nameReview = submissions.filter((s) => s.name_needs_review || s.student_id === null);
   const bubbleTasks = [];
@@ -6462,12 +7043,29 @@ function renderReviewQueueTab(body, exam, roster, submissions) {
     }
   }
 
+  const dupBannerHtml = dupSubGroups.length > 0 ? `
+    <div style="padding:12px 14px;border-radius:12px;border:1px solid var(--red-border);background:var(--red-soft);color:#7f1d1d;font-size:12.5px" class="stack">
+      <div style="font-weight:700">⚠️ 重复交卷提醒：以下学生在本场考试有多份答卷（疑似重复上传或同班重名混判，请点击卷号核对）</div>
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        ${dupSubGroups.map((grp) => `
+          <div style="background:#fff;border:1px solid var(--red-border);border-radius:8px;padding:4px 10px;display:inline-flex;align-items:center;gap:6px">
+            <strong>${grp.student_no ? esc(grp.student_no) + ' ' : ''}${esc(grp.name)}（${grp.subIds.length}份）：</strong>
+            ${grp.subIds.map((id) => `<button class="btn btn-xs" style="color:#991b1b;font-family:monospace;font-weight:700" onclick="openSheetViewerModal(${id})">#${id}</button>`).join('')}
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  ` : '';
+
   if (alignFailed.length === 0 && nameReview.length === 0 && bubbleTasks.length === 0) {
     body.innerHTML = `
-      <div class="card card-pad" style="padding:48px;text-align:center">
-        <div style="font-size:34px;margin-bottom:6px">✅</div>
-        <h3 style="margin:0 0 6px">全部待复核项已处理完成！</h3>
-        <div style="font-size:13px;color:var(--text-muted)">所有试卷对齐、姓名归属与涂卡识别均已确认，可以直接查看学情分析或导出成绩与批改卷。</div>
+      <div class="stack">
+        ${dupBannerHtml}
+        <div class="card card-pad" style="padding:48px;text-align:center">
+          <div style="font-size:34px;margin-bottom:6px">✅</div>
+          <h3 style="margin:0 0 6px">全部待复核项已处理完成！</h3>
+          <div style="font-size:13px;color:var(--text-muted)">所有试卷对齐、姓名归属与涂卡识别均已确认，可以直接查看学情分析或导出成绩与批改卷。</div>
+        </div>
       </div>
     `;
     AppState.focusedReviewKey = null;
@@ -6485,6 +7083,7 @@ function renderReviewQueueTab(body, exam, roster, submissions) {
 
   body.innerHTML = `
     <div class="stack">
+      ${dupBannerHtml}
       ${alignFailed.length > 0 ? `
         <div class="stack">
           <div style="font-weight:700;color:var(--red)">📐 卷面自动对齐失败 · 需手动 4 点透视校正（${alignFailed.length} 份）</div>
@@ -6515,34 +7114,70 @@ function renderReviewQueueTab(body, exam, roster, submissions) {
         <div class="stack">
           <div style="font-weight:700">👤 姓名 / 学号待确认（${nameReview.length} 份）</div>
           <div class="grid-2">
-            ${nameReview.map((sub) => `
-              <div class="review-card" style="border-color:var(--amber-border)">
-                <div class="row-between" style="font-size:12px;color:var(--text-muted);margin-bottom:8px">
-                  <span>试卷 #${sub.id} · 识别文本：${esc(sub.ocr_raw_text || '未自动识出（请对照下方裁切图点选）')}</span>
-                  <button class="btn btn-xs" onclick="openSheetViewerModal(${sub.id})">查看整卷</button>
+            ${nameReview.map((sub) => {
+              const dupInfo = getSubmissionDuplicateInfo(sub, roster, submissions, dupNameMap, subMap);
+              const confById = new Map((sub.name_candidates || []).map((c) => [c.student_id, c.confidence]));
+              const candidateBtns = [];
+              const seenCandIds = new Set();
+              if (dupInfo.isDupName) {
+                for (const peer of dupInfo.sameNamePeers) {
+                  seenCandIds.add(peer.id);
+                  candidateBtns.push({
+                    student_id: peer.id,
+                    student_no: peer.student_no || '',
+                    name: peer.name,
+                    confidence: confById.get(peer.id),
+                  });
+                }
+              }
+              for (const c of sub.name_candidates || []) {
+                if (!seenCandIds.has(c.student_id)) {
+                  seenCandIds.add(c.student_id);
+                  candidateBtns.push(c);
+                }
+              }
+              const dupNameLabel = dupInfo.sameNamePeers[0]?.name || sub.student_name;
+              const otherDupIds = dupInfo.dupSubIds.filter((id) => id !== sub.id);
+              return `
+                <div class="review-card" style="border-color:${dupInfo.isDupName || dupInfo.isDupSubmission ? 'var(--red-border)' : 'var(--amber-border)'}">
+                  <div class="row-between" style="font-size:12px;color:var(--text-muted);margin-bottom:8px">
+                    <span>试卷 #${sub.id} · 识别文本：${esc(sub.ocr_raw_text || '未自动识出（请对照下方裁切图点选）')}</span>
+                    <button class="btn btn-xs" onclick="openSheetViewerModal(${sub.id})">查看整卷</button>
+                  </div>
+                  ${dupInfo.isDupName ? `<div style="font-size:12px;font-weight:600;background:var(--amber-soft);border:1px solid var(--amber-border);color:#92400e;padding:6px 10px;border-radius:8px;margin-bottom:8px">⚠️ 同班重名（${esc(dupNameLabel)} 共 ${dupInfo.sameNamePeers.length} 人）：请对照学号 / 座位号确认归属</div>` : ''}
+                  ${dupInfo.isDupSubmission ? `<div style="font-size:12px;font-weight:600;background:var(--red-soft);border:1px solid var(--red-border);color:#991b1b;padding:6px 10px;border-radius:8px;margin-bottom:8px">⚠️ 重复交卷提醒：该生在本场考试已有 ${dupInfo.dupSubIds.length} 份记录（含 ${otherDupIds.map((id) => `#${id}`).join('、')}），疑似重复上传或同班重名</div>` : ''}
+                  ${sub.name_crop_url
+                    ? `<div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:6px;text-align:center;margin-bottom:10px">
+                        <img src="${sub.name_crop_url}" style="max-height:105px;max-width:100%;object-fit:contain" />
+                      </div>`
+                    : `<div style="font-size:12px;color:var(--text-subtle);margin-bottom:10px">模板未配置姓名裁剪区域</div>`}
+                  ${candidateBtns.length > 0 ? `
+                    <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:4px">${dupInfo.isDupName ? '重名与候选学生（请核对学号后一键指派）：' : '推荐匹配学生：'}</div>
+                    <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
+                      ${candidateBtns.map((c) => {
+                        const alreadySub = dupInfo.otherAssignedIds.has(c.student_id);
+                        return `
+                          <button class="btn btn-xs ${alreadySub ? '' : 'btn-primary'}" style="${alreadySub ? 'background:var(--amber-soft);border-color:var(--amber-border);color:#92400e' : ''}" onclick="assignSubStudent(${sub.id}, ${c.student_id})">
+                            ${c.student_no ? esc(c.student_no) + ' ' : '无学号 '}${esc(c.name)}${c.confidence !== undefined ? ` (${Math.round(c.confidence * 100)}%)` : ''}${dupInfo.isDupName ? ` · ${alreadySub ? '已交' : '未交'}` : ''}
+                          </button>
+                        `;
+                      }).join('')}
+                    </div>` : ''}
+                  <div class="row">
+                    <select id="name-sel-${sub.id}" class="select" style="flex:1">
+                      <option value="">-- 从班级花名册选择学生 --</option>
+                      ${roster.map((r) => {
+                        const isDup = dupNameMap.has(String(r.name || '').trim());
+                        const isAssigned = dupInfo.otherAssignedIds.has(r.id);
+                        const tags = [isDup ? '重名' : '', isAssigned ? '已交' : ''].filter(Boolean).join('/');
+                        return `<option value="${r.id}" ${sub.student_id === r.id ? 'selected' : ''}>${r.student_no ? esc(r.student_no) + ' - ' : ''}${esc(r.name)}${tags ? ` (${tags})` : ''}</option>`;
+                      }).join('')}
+                    </select>
+                    <button class="btn btn-dark btn-sm" onclick="assignSubStudent(${sub.id}, Number(document.getElementById('name-sel-${sub.id}').value || 0))">确认归属</button>
+                  </div>
                 </div>
-                ${sub.name_crop_url
-                  ? `<div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:6px;text-align:center;margin-bottom:10px">
-                      <img src="${sub.name_crop_url}" style="max-height:105px;max-width:100%;object-fit:contain" />
-                    </div>`
-                  : `<div style="font-size:12px;color:var(--text-subtle);margin-bottom:10px">模板未配置姓名裁剪区域</div>`}
-                ${(sub.name_candidates || []).length > 0 ? `
-                  <div class="row" style="margin-bottom:8px">
-                    ${sub.name_candidates.map((c) => `
-                      <button class="btn btn-xs btn-primary" onclick="assignSubStudent(${sub.id}, ${c.student_id})">
-                        ${c.student_no ? esc(c.student_no) + ' ' : ''}${esc(c.name)} (${Math.round(c.confidence * 100)}%)
-                      </button>
-                    `).join('')}
-                  </div>` : ''}
-                <div class="row">
-                  <select id="name-sel-${sub.id}" class="select" style="flex:1">
-                    <option value="">-- 从班级花名册选择学生 --</option>
-                    ${roster.map((r) => `<option value="${r.id}" ${sub.student_id === r.id ? 'selected' : ''}>${r.student_no ? esc(r.student_no) + ' - ' : ''}${esc(r.name)}</option>`).join('')}
-                  </select>
-                  <button class="btn btn-dark btn-sm" onclick="assignSubStudent(${sub.id}, Number(document.getElementById('name-sel-${sub.id}').value || 0))">确认归属</button>
-                </div>
-              </div>
-            `).join('')}
+              `;
+            }).join('')}
           </div>
         </div>
       ` : ''}
@@ -6661,11 +7296,12 @@ async function confirmAllBlanksAction() {
   await renderSessionPage(document.getElementById('view-root'));
 }
 
-function renderAllSubmissionsTab(body, submissions) {
+function renderAllSubmissionsTab(body, roster, submissions) {
   if (submissions.length === 0) {
     body.innerHTML = `<div class="card card-pad" style="padding:48px;text-align:center;color:var(--text-muted)">尚未上传学生答题卡，请在上方批量上传或使用摄像头拍照批阅。</div>`;
     return;
   }
+  const { dupNameMap, subMap } = analyzeRosterAndSubmissions(roster, submissions);
   body.innerHTML = `
     <div class="card">
       <div class="table-wrap">
@@ -6674,11 +7310,16 @@ function renderAllSubmissionsTab(body, submissions) {
           <tbody>
             ${submissions.map((s) => {
               const ab = ALIGN_BADGE[s.alignment_status] || { label: s.alignment_status, cls: 'badge-slate' };
+              const dupInfo = getSubmissionDuplicateInfo(s, roster, submissions, dupNameMap, subMap);
               return `
                 <tr>
                   <td>${s.id}</td>
                   <td><code>${esc(s.student_no || '-')}</code></td>
-                  <td><strong>${esc(s.student_name || '未匹配学生')}</strong></td>
+                  <td>
+                    <strong>${esc(s.student_name || '未匹配学生')}</strong>
+                    ${dupInfo.isDupName ? '<span class="badge badge-amber" style="margin-left:6px">重名</span>' : ''}
+                    ${dupInfo.isDupSubmission ? `<span class="badge badge-red" style="margin-left:4px">重复交卷 (${dupInfo.dupSubIds.length}份)</span>` : ''}
+                  </td>
                   <td><span class="badge ${ab.cls}">${ab.label}</span></td>
                   <td><strong style="color:var(--red)">${s.score}</strong> / ${s.max_score}</td>
                   <td>${s.correct_count} / ${s.total_questions}</td>
@@ -7146,10 +7787,21 @@ async function openSheetViewerModal(subId) {
   if (!sub) return;
   let imgMode = 'annotated';
   let editingQ = null;
+  let editingBoxes = false;
+  let boxDraft = {};
+  let boxDrag = null;
+
+  const hasHomeworkBoxes = () =>
+    sub.alignment_status === 'ai_direct' ||
+    (sub.answers || []).some((a) => Array.isArray(a.bbox) && a.bbox.length === 4);
 
   const renderModal = () => {
     const modal = document.getElementById('modal-root');
+    const liveSubmissions = currentSessionCache?.submissions || [];
+    const { dupNameMap, subMap } = analyzeRosterAndSubmissions(roster, liveSubmissions);
+    const dupInfo = getSubmissionDuplicateInfo(sub, roster, liveSubmissions, dupNameMap, subMap);
     const imgSrc = imgMode === 'annotated' ? sub.annotated_image_url : (sub.aligned_image_url || sub.raw_image_url);
+    const baseImgSrc = sub.aligned_image_url || sub.raw_image_url;
     modal.innerHTML = `
       <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
         <div class="modal-panel" style="max-width:1160px">
@@ -7170,13 +7822,36 @@ async function openSheetViewerModal(subId) {
             <div class="col-8" style="background:#f1f5f9;display:flex;flex-direction:column;border-right:1px solid var(--border);max-height:78vh">
               <div class="row-between" style="padding:8px 14px;background:#fff;border-bottom:1px solid var(--border)">
                 <div class="row">
-                  <button class="btn btn-xs ${imgMode === 'annotated' ? 'btn-dark' : ''}" id="sv-m-ann">红绿批改标记图</button>
-                  <button class="btn btn-xs ${imgMode === 'aligned' ? 'btn-dark' : ''}" id="sv-m-aln">纠偏后原图</button>
+                  ${!editingBoxes ? `
+                    <button class="btn btn-xs ${imgMode === 'annotated' ? 'btn-dark' : ''}" id="sv-m-ann">红绿批改标记图</button>
+                    <button class="btn btn-xs ${imgMode === 'aligned' ? 'btn-dark' : ''}" id="sv-m-aln">纠偏后原图</button>
+                    ${hasHomeworkBoxes() ? `<button class="btn btn-xs" style="background:var(--primary-soft);color:#065f46;border-color:var(--primary-border)" id="sv-edit-boxes">🎯 微调红绿框</button>` : ''}
+                  ` : `
+                    <span style="font-size:12px;font-weight:700;color:#065f46">拖动方框移动位置，拖动右下角圆点缩放大小</span>
+                    <button class="btn btn-xs btn-primary" id="sv-save-boxes">✓ 保存框位</button>
+                    <button class="btn btn-xs" id="sv-cancel-boxes">取消</button>
+                  `}
                 </div>
                 <span style="font-size:12px;color:var(--text-muted)">对齐方式：${esc((ALIGN_BADGE[sub.alignment_status] || {}).label || sub.alignment_status)}</span>
               </div>
               <div style="flex:1;overflow:auto;padding:14px;text-align:center">
-                <img src="${imgSrc}" style="max-width:100%;border-radius:8px;box-shadow:var(--shadow-sm)" />
+                ${editingBoxes ? `
+                  <div id="sv-box-stage" style="position:relative;display:inline-block;max-width:100%;user-select:none">
+                    <img src="${baseImgSrc}" draggable="false" style="max-width:100%;border-radius:8px;box-shadow:var(--shadow-sm);display:block;pointer-events:none" />
+                    ${(sub.answers || []).map((a) => {
+                      const b = boxDraft[a.question_no];
+                      if (!b) return '';
+                      const clr = a.needs_review ? '#d97706' : a.is_correct ? '#16a34a' : '#dc2626';
+                      const bg = a.needs_review ? 'rgba(217,119,6,0.14)' : a.is_correct ? 'rgba(22,163,74,0.14)' : 'rgba(220,38,38,0.14)';
+                      return `
+                        <div data-box-move="${a.question_no}" style="position:absolute;left:${b[0] * 100}%;top:${b[1] * 100}%;width:${b[2] * 100}%;height:${b[3] * 100}%;border:2px solid ${clr};background:${bg};border-radius:5px;cursor:move;z-index:20">
+                          <span style="position:absolute;top:-19px;left:0;background:${clr};color:#fff;font-size:10px;font-weight:700;padding:1px 5px;border-radius:4px;white-space:nowrap;pointer-events:none">Q${esc(a.question_label || a.question_no)}</span>
+                          <div data-box-resize="${a.question_no}" title="拖拽调整大小" style="position:absolute;right:-6px;bottom:-6px;width:13px;height:13px;border-radius:50%;background:${clr};border:2px solid #fff;cursor:nwse-resize"></div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : `<img src="${imgSrc}" style="max-width:100%;border-radius:8px;box-shadow:var(--shadow-sm)" />`}
               </div>
             </div>
             <div class="col-4 stack" style="padding:14px;overflow-y:auto;max-height:78vh">
@@ -7185,8 +7860,15 @@ async function openSheetViewerModal(subId) {
                 ${sub.name_crop_url ? `<div style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:6px;text-align:center"><img src="${sub.name_crop_url}" style="max-height:76px;max-width:100%;object-fit:contain" /></div>` : ''}
                 <select id="sv-stu-sel" class="select">
                   <option value="">-- 未匹配学生 --</option>
-                  ${roster.map((r) => `<option value="${r.id}" ${sub.student_id === r.id ? 'selected' : ''}>${r.student_no ? esc(r.student_no) + ' - ' : ''}${esc(r.name)}</option>`).join('')}
+                  ${roster.map((r) => {
+                    const isDup = dupNameMap.has(String(r.name || '').trim());
+                    const isAssigned = dupInfo.otherAssignedIds.has(r.id);
+                    const tags = [isDup ? '重名' : '', isAssigned ? '已交' : ''].filter(Boolean).join('/');
+                    return `<option value="${r.id}" ${sub.student_id === r.id ? 'selected' : ''}>${r.student_no ? esc(r.student_no) + ' - ' : ''}${esc(r.name)}${tags ? ` (${tags})` : ''}</option>`;
+                  }).join('')}
                 </select>
+                ${dupInfo.isDupName ? `<div style="font-size:12px;background:var(--amber-soft);border:1px solid var(--amber-border);color:#92400e;padding:6px 10px;border-radius:8px">⚠️ 同班重名（${esc(dupInfo.sameNamePeers[0]?.name || '')} 共 ${dupInfo.sameNamePeers.length} 人）：请核对学号归属</div>` : ''}
+                ${dupInfo.isDupSubmission ? `<div style="font-size:12px;background:var(--red-soft);border:1px solid var(--red-border);color:#991b1b;padding:6px 10px;border-radius:8px">⚠️ 重复交卷提醒：该生本场已有 ${dupInfo.dupSubIds.length} 份记录（${dupInfo.dupSubIds.map((id) => `#${id}`).join('、')}）</div>` : ''}
               </div>
               ${sub.warning_message ? `<div style="font-size:12px;background:var(--amber-soft);border:1px solid var(--amber-border);color:#92400e;padding:8px 10px;border-radius:8px">${esc(sub.warning_message)}</div>` : ''}
               <div>
@@ -7205,6 +7887,7 @@ async function openSheetViewerModal(subId) {
                           <span style="font-family:monospace;font-weight:700;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.selected || '空')}${!isSubj ? ` <span style="color:var(--text-subtle);font-weight:400">/ ${esc(a.standard_answer)}</span>` : ''}</span>
                         </div>
                         ${a.ai_comment ? `<div style="font-size:11px;color:#5b21b6;margin-top:3px;line-height:1.35">${esc(a.ai_comment)}</div>` : ''}
+                        ${editingBoxes && !boxDraft[a.question_no] ? `<button class="btn btn-xs" style="margin-top:5px" data-add-box="${a.question_no}">+ 添加红绿框</button>` : ''}
                         ${isEd && isSubj ? `<div class="row" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(0,0,0,0.08)">
                           <button class="btn btn-xs btn-primary" data-score-q="${a.question_no}" data-score-v="${a.max_score}">满分</button>
                           <button class="btn btn-xs" data-score-q="${a.question_no}" data-score-v="${Number((a.max_score * 0.5).toFixed(1))}">半分</button>
@@ -7226,8 +7909,88 @@ async function openSheetViewerModal(subId) {
       </div>
     `;
 
-    document.getElementById('sv-m-ann').onclick = () => { imgMode = 'annotated'; renderModal(); };
-    document.getElementById('sv-m-aln').onclick = () => { imgMode = 'aligned'; renderModal(); };
+    if (!editingBoxes) {
+      document.getElementById('sv-m-ann').onclick = () => { imgMode = 'annotated'; renderModal(); };
+      document.getElementById('sv-m-aln').onclick = () => { imgMode = 'aligned'; renderModal(); };
+      const ebBtn = document.getElementById('sv-edit-boxes');
+      if (ebBtn) {
+        ebBtn.onclick = () => {
+          boxDraft = {};
+          for (const a of sub.answers || []) {
+            if (Array.isArray(a.bbox) && a.bbox.length === 4) boxDraft[a.question_no] = [...a.bbox];
+          }
+          editingBoxes = true;
+          renderModal();
+        };
+      }
+    } else {
+      document.getElementById('sv-cancel-boxes').onclick = () => { editingBoxes = false; renderModal(); };
+      document.getElementById('sv-save-boxes').onclick = async () => {
+        sub = await updateSubmissionOverride(sub, exam, roster, { bbox_overrides: boxDraft }, settings.multi_partial_credit !== false);
+        editingBoxes = false;
+        imgMode = 'annotated';
+        showToast('已更新红绿框位置', 'success');
+        renderModal();
+        renderSessionPage(document.getElementById('view-root'));
+      };
+      const stage = document.getElementById('sv-box-stage');
+      if (stage) {
+        const getPt = (ev) => {
+          const rect = stage.getBoundingClientRect();
+          return {
+            x: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
+            y: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height)),
+          };
+        };
+        stage.querySelectorAll('[data-box-move]').forEach((el) => {
+          el.onpointerdown = (ev) => {
+            if (ev.target?.dataset?.boxResize) return;
+            ev.stopPropagation();
+            const qn = Number(el.dataset.boxMove);
+            const pt = getPt(ev);
+            stage.setPointerCapture(ev.pointerId);
+            boxDrag = { qNo: qn, kind: 'move', startX: pt.x, startY: pt.y, orig: [...boxDraft[qn]] };
+          };
+        });
+        stage.querySelectorAll('[data-box-resize]').forEach((el) => {
+          el.onpointerdown = (ev) => {
+            ev.stopPropagation();
+            const qn = Number(el.dataset.boxResize);
+            const pt = getPt(ev);
+            stage.setPointerCapture(ev.pointerId);
+            boxDrag = { qNo: qn, kind: 'resize', startX: pt.x, startY: pt.y, orig: [...boxDraft[qn]] };
+          };
+        });
+        stage.onpointermove = (ev) => {
+          if (!boxDrag) return;
+          const pt = getPt(ev);
+          const dx = pt.x - boxDrag.startX;
+          const dy = pt.y - boxDrag.startY;
+          const [ox, oy, ow, oh] = boxDrag.orig;
+          if (boxDrag.kind === 'move') {
+            boxDraft[boxDrag.qNo] = [Math.max(0, Math.min(1 - ow, ox + dx)), Math.max(0, Math.min(1 - oh, oy + dy)), ow, oh];
+          } else {
+            boxDraft[boxDrag.qNo] = [ox, oy, Math.max(0.015, Math.min(1 - ox, ow + dx)), Math.max(0.015, Math.min(1 - oy, oh + dy))];
+          }
+          const b = boxDraft[boxDrag.qNo];
+          const boxEl = stage.querySelector(`[data-box-move="${boxDrag.qNo}"]`);
+          if (boxEl) {
+            boxEl.style.left = `${b[0] * 100}%`;
+            boxEl.style.top = `${b[1] * 100}%`;
+            boxEl.style.width = `${b[2] * 100}%`;
+            boxEl.style.height = `${b[3] * 100}%`;
+          }
+        };
+        stage.onpointerup = () => { boxDrag = null; };
+      }
+      modal.querySelectorAll('[data-add-box]').forEach((el) => {
+        el.onclick = () => {
+          const qn = Number(el.dataset.addBox);
+          boxDraft[qn] = [0.35, Math.min(0.88, 0.15 + qn * 0.06), 0.08, 0.045];
+          renderModal();
+        };
+      });
+    }
     const warpBtn = document.getElementById('sv-warp');
     if (warpBtn) warpBtn.onclick = () => { closeModal(); openManualWarpModal(sub.id); };
     document.getElementById('sv-del').onclick = async () => {
@@ -7239,8 +8002,8 @@ async function openSheetViewerModal(subId) {
     document.getElementById('sv-stu-sel').onchange = async (e) => {
       const sid = e.target.value ? Number(e.target.value) : null;
       sub = await updateSubmissionOverride(sub, exam, roster, { student_id: sid, confirm_name: true }, settings.multi_partial_credit !== false);
+      await renderSessionPage(document.getElementById('view-root'));
       renderModal();
-      renderSessionPage(document.getElementById('view-root'));
     };
     document.getElementById('sv-ai').onclick = async () => {
       if (!settings.ai_provider || settings.ai_provider === 'disabled' || !settings.ai_api_key) {
@@ -7410,11 +8173,26 @@ function openCameraCaptureModal() {
 }
 
 // ==================== SETTINGS PAGE ====================
+const HTML_AI_PRESETS = [
+  { id: 'gemini', label: 'Gemini 3.5 Flash Lite', tag: '', provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-3.5-flash-lite' },
+  { id: 'qwen3', label: '通义千问 Qwen3-VL-Plus', tag: '国内推荐', provider: 'openai_compatible', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen3-vl-plus' },
+  { id: 'qwen_max', label: '通义千问 Qwen-VL-Max', tag: '国内直连', provider: 'openai_compatible', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-vl-max' },
+  { id: 'doubao', label: '豆包视觉（火山方舟）', tag: '国内高性价比', provider: 'openai_compatible', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-1-5-vision-pro-32k' },
+  { id: 'glm45', label: '智谱 GLM-4.5V', tag: '国内直连', provider: 'openai_compatible', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4.5v' },
+  { id: 'glm_flash', label: '智谱 GLM-4V-Flash', tag: '免费档', provider: 'openai_compatible', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4v-flash' },
+  { id: 'sf', label: '硅基流动 Qwen2.5-VL-72B', tag: '国内聚合', provider: 'openai_compatible', baseUrl: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-VL-72B-Instruct' },
+  { id: 'kimi', label: '月之暗面 Kimi 视觉', tag: '国内直连', provider: 'openai_compatible', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k-vision-preview' },
+  { id: 'openai', label: 'OpenAI GPT-4o-mini', tag: '', provider: 'openai_compatible', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+];
+
 async function renderSettingsPage(root) {
   const cfg = await DB.getSettings();
   let draft = { ...cfg };
 
   const render = () => {
+    const cleanBase = String(draft.ai_base_url || '').trim().replace(/\/+$/, '');
+    const isVolces = cleanBase.includes('volces.com');
+    const isNonGeminiCompat = draft.ai_provider === 'openai_compatible' && !String(draft.ai_model || '').toLowerCase().includes('gemini');
     root.innerHTML = `
       <div class="stack" style="max-width:860px">
         <div class="page-head">
@@ -7428,13 +8206,13 @@ async function renderSettingsPage(root) {
           <div class="card card-pad stack">
             <strong>✨ 视觉大模型双引擎配置</strong>
             <div style="font-size:12.5px;color:var(--text-muted)">
-              支持 Gemini 原生与支持浏览器 CORS 的 OpenAI 兼容视觉接口（如通义千问 Qwen-VL、OpenAI GPT-4o）。注：部分第三方中转站若屏蔽浏览器跨域请求，可使用原版 Python 本地服务。
+              支持 Gemini 原生与国内直连 OpenAI 兼容视觉接口（通义千问 / 豆包 / 智谱 / 硅基流动 / Kimi / GPT-4o）。注：部分平台若限制浏览器跨域（CORS），建议改用本地 Python 完整版。
             </div>
             <div class="grid-3">
               ${[
                 ['disabled', '关闭（纯本地运行）', '红卡 OMR 算法全自动判卷，零费用'],
-                ['gemini', 'Gemini 原生接口', '推荐 gemini-2.5-flash，手写与识图强'],
-                ['openai_compatible', 'OpenAI 兼容视觉接口', '支持 Qwen-VL / 硅基流动 / GPT-4o'],
+                ['gemini', 'Gemini 原生接口', '推荐 gemini-3.5-flash-lite，手写与识图强'],
+                ['openai_compatible', '国内 / OpenAI 兼容接口', '通义千问 / 豆包 / 智谱 / 硅基流动 / Kimi / GPT-4o'],
               ].map(([id, title, desc]) => `
                 <button type="button" class="card card-pad" style="text-align:left;cursor:pointer;border:2px solid ${draft.ai_provider === id ? 'var(--primary)' : 'var(--border)'};background:${draft.ai_provider === id ? 'var(--primary-soft)' : '#fff'}"
                         data-prov="${id}">
@@ -7446,13 +8224,15 @@ async function renderSettingsPage(root) {
 
             ${draft.ai_provider !== 'disabled' ? `
               <div class="stack" style="padding-top:10px;border-top:1px solid var(--border)">
-                <div class="row" style="font-size:12px">
-                  <span style="color:var(--text-muted)">常用预设快填：</span>
-                  <button type="button" class="btn btn-xs" id="pre-gemini">Gemini 2.5 Flash</button>
-                  <button type="button" class="btn btn-xs" id="pre-qwen">阿里云百炼 Qwen-VL-Max</button>
-                  <button type="button" class="btn btn-xs" id="pre-sf">硅基流动 Qwen2.5-VL-72B</button>
-                  <button type="button" class="btn btn-xs" id="pre-openai">OpenAI GPT-4o-mini</button>
+                <div class="row" style="font-size:12px;flex-wrap:wrap">
+                  <span style="color:var(--text-muted)">一键填入常用视觉模型：</span>
+                  ${HTML_AI_PRESETS.map((p) => {
+                    const active = draft.ai_provider === p.provider && String(draft.ai_model || '').trim() === p.model && cleanBase === p.baseUrl;
+                    return `<button type="button" class="btn btn-xs ${active ? 'btn-primary' : ''}" data-preset-id="${p.id}">${esc(p.label)}${p.tag ? ` · ${esc(p.tag)}` : ''}</button>`;
+                  }).join('')}
                 </div>
+                ${isVolces ? `<div style="font-size:12px;background:var(--amber-soft);border:1px solid var(--amber-border);color:#92400e;padding:7px 10px;border-radius:8px">火山方舟提示：模型名称请填你在方舟控制台开通的视觉模型 ID（或自建推理接入点 ID <code>ep-xxxx</code>）。</div>` : ''}
+                ${isNonGeminiCompat ? `<div style="font-size:12px;background:var(--surface-muted);border:1px solid var(--border);color:var(--text-muted);padding:7px 10px;border-radius:8px">已自动启用国产 / OpenAI 视觉模型兼容：使用 <code>bbox_2d [xmin, ymin, xmax, ymax]</code> 定位坐标与 JSON 自动降级重试，避免切换模型后红绿框偏位或参数报错。</div>` : ''}
                 <div class="grid-2">
                   <div>
                     <label class="field-label">双引擎默认策略</label>
@@ -7474,6 +8254,13 @@ async function renderSettingsPage(root) {
                     <input id="set-apikey" type="password" class="input" value="${esc(draft.ai_api_key)}" placeholder="sk-... 或 AIza..." />
                   </div>
                 </div>
+                <label class="row" style="font-size:12.5px;cursor:pointer;background:var(--purple-soft);border:1px solid #ddd6fe;padding:9px 12px;border-radius:10px;align-items:flex-start">
+                  <input type="checkbox" id="set-refine-bbox" ${draft.homework_refine_bbox !== false ? 'checked' : ''} style="margin-top:3px" />
+                  <span>
+                    <strong style="color:#4c1d95">练习册 AI 直批启用「二次纯定位校准」</strong>
+                    <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">先完成判分，再用一次轻量级纯坐标识别精准校准每道题的红绿框位置，大幅减少偏移（约多耗时 2~3 秒/页）。</div>
+                  </span>
+                </label>
                 <div class="row">
                   <button type="button" class="btn btn-sm btn-dark" id="set-test-ai">🧪 测试 AI 视觉连接</button>
                   <span id="set-test-msg" style="font-size:12.5px"></span>
@@ -7532,7 +8319,13 @@ async function renderSettingsPage(root) {
     `;
 
     root.querySelectorAll('[data-prov]').forEach((b) => {
-      b.onclick = () => { draft.ai_provider = b.dataset.prov; render(); };
+      b.onclick = () => {
+        draft.ai_provider = b.dataset.prov;
+        if (draft.ai_provider === 'gemini' && !String(draft.ai_base_url || '').trim()) {
+          draft.ai_base_url = 'https://generativelanguage.googleapis.com/v1beta';
+        }
+        render();
+      };
     });
 
     const syncInputs = () => {
@@ -7541,6 +8334,8 @@ async function renderSettingsPage(root) {
         draft.ai_model = document.getElementById('set-model').value.trim();
         draft.ai_base_url = document.getElementById('set-baseurl').value.trim();
         draft.ai_api_key = document.getElementById('set-apikey').value.trim();
+        const refEl = document.getElementById('set-refine-bbox');
+        if (refEl) draft.homework_refine_bbox = refEl.checked;
       }
       draft.omr_fill_threshold = Number(document.getElementById('set-fill').value) || 0.22;
       draft.omr_low_threshold = Number(document.getElementById('set-low').value) || 0.11;
@@ -7550,39 +8345,39 @@ async function renderSettingsPage(root) {
     };
 
     if (draft.ai_provider !== 'disabled') {
-      document.getElementById('pre-gemini').onclick = () => {
-        draft.ai_provider = 'gemini';
-        draft.ai_base_url = 'https://generativelanguage.googleapis.com/v1beta';
-        draft.ai_model = 'gemini-2.5-flash';
-        render();
-      };
-      document.getElementById('pre-qwen').onclick = () => {
-        draft.ai_provider = 'openai_compatible';
-        draft.ai_base_url = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
-        draft.ai_model = 'qwen-vl-max';
-        render();
-      };
-      document.getElementById('pre-sf').onclick = () => {
-        draft.ai_provider = 'openai_compatible';
-        draft.ai_base_url = 'https://api.siliconflow.cn/v1';
-        draft.ai_model = 'Qwen/Qwen2.5-VL-72B-Instruct';
-        render();
-      };
-      document.getElementById('pre-openai').onclick = () => {
-        draft.ai_provider = 'openai_compatible';
-        draft.ai_base_url = 'https://api.openai.com/v1';
-        draft.ai_model = 'gpt-4o-mini';
-        render();
-      };
+      root.querySelectorAll('[data-preset-id]').forEach((btn) => {
+        btn.onclick = () => {
+          const preset = HTML_AI_PRESETS.find((p) => p.id === btn.dataset.presetId);
+          if (!preset) return;
+          draft.ai_provider = preset.provider;
+          draft.ai_base_url = preset.baseUrl;
+          draft.ai_model = preset.model;
+          render();
+        };
+      });
       document.getElementById('set-test-ai').onclick = async () => {
         syncInputs();
         const msgEl = document.getElementById('set-test-msg');
         msgEl.textContent = '正在发送测试图片...';
         msgEl.style.color = 'var(--text-muted)';
-        const res = await testAiConnection(draft);
-        msgEl.textContent = res.message;
-        msgEl.style.color = res.ok ? 'var(--primary)' : 'var(--red)';
+        const res = await runAutoAiCheck(draft);
+        if (res && msgEl) {
+          msgEl.textContent = res.message;
+          msgEl.style.color = res.ok ? 'var(--primary)' : 'var(--red)';
+        }
       };
+
+      if (draft.ai_api_key && String(draft.ai_api_key).trim()) {
+        const msgEl = document.getElementById('set-test-msg');
+        if (lastAutoAiTestResult && msgEl) {
+          msgEl.textContent = lastAutoAiTestResult.message;
+          msgEl.style.color = lastAutoAiTestResult.ok ? 'var(--primary)' : 'var(--red)';
+        } else if (msgEl) {
+          msgEl.textContent = '正在自动检测连接...';
+          msgEl.style.color = 'var(--text-muted)';
+          runAutoAiCheck(draft);
+        }
+      }
     }
 
     document.getElementById('set-reset-omr').onclick = () => {
@@ -7599,6 +8394,7 @@ async function renderSettingsPage(root) {
       syncInputs();
       await DB.saveSettings(draft);
       showToast('设置已保存！', 'success');
+      runAutoAiCheck(draft);
     };
 
     document.getElementById('btn-backup-exp').onclick = async () => {
@@ -7658,6 +8454,7 @@ window.addEventListener('DOMContentLoaded', () => {
   depListeners.add(renderDepBadges);
   renderDepBadges();
   initAllDepsBackground();
+  runAutoAiCheck();
   navigate('dashboard');
 });
 

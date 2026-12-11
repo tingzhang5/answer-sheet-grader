@@ -17,10 +17,11 @@ def read_settings() -> SettingsPayload:
         ai_mode=s.get("ai_mode", "smart"),  # type: ignore[arg-type]
         ai_api_key=s.get("ai_api_key", ""),
         ai_base_url=s.get("ai_base_url", ""),
-        ai_model=s.get("ai_model", "gemini-2.5-flash"),
+        ai_model=s.get("ai_model", "gemini-3.5-flash-lite"),
         omr_fill_threshold=float(s.get("omr_fill_threshold", "0.22")),
         omr_low_threshold=float(s.get("omr_low_threshold", "0.11")),
         omr_margin_threshold=float(s.get("omr_margin_threshold", "0.09")),
+        homework_refine_bbox=str(s.get("homework_refine_bbox", "true")).lower() == "true",
     )
 
 
@@ -35,6 +36,7 @@ def update_settings(payload: SettingsPayload) -> SettingsPayload:
         "omr_fill_threshold": str(payload.omr_fill_threshold),
         "omr_low_threshold": str(payload.omr_low_threshold),
         "omr_margin_threshold": str(payload.omr_margin_threshold),
+        "homework_refine_bbox": "true" if payload.homework_refine_bbox else "false",
     }
     with db_session() as conn:
         for k, v in items.items():

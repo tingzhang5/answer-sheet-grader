@@ -278,6 +278,7 @@ def override_submission(submission_id: int, payload: SubmissionOverrideRequest) 
             answer_overrides=payload.answers,
             score_overrides=payload.score_overrides,
             comment_overrides=payload.comment_overrides,
+            bbox_overrides=payload.bbox_overrides,
             confirm_all_questions=payload.confirm_all_questions,
         )
     except ValueError as exc:

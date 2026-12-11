@@ -2,6 +2,12 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Sparkles, UserCheck } from 'lucide-react'
 import { api } from '../api'
 import type { AnswerResultItem, SubmissionItem } from '../types'
+import {
+  getDuplicateNameMap,
+  getDuplicateSubmissionGroups,
+  getStudentSubmissionMap,
+  getSubmissionDuplicateInfo,
+} from '../utils/rosterWarnings'
 
 interface Props {
   submissions: SubmissionItem[]
@@ -23,6 +29,11 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
   const [manualSelectMap, setManualSelectMap] = useState<Record<number, string>>({})
   const [scoreDraftMap, setScoreDraftMap] = useState<Record<string, string>>({})
   const [focusedTask, setFocusedTask] = useState<{ subId: number; qNo: number } | null>(null)
+
+  const dupNameMap = useMemo(() => getDuplicateNameMap(roster), [roster])
+  const subMap = useMemo(() => getStudentSubmissionMap(submissions), [submissions])
+  const dupSubGroups = useMemo(() => getDuplicateSubmissionGroups(roster, submissions), [roster, submissions])
+  const subById = useMemo(() => new Map(submissions.map((s) => [s.id, s])), [submissions])
 
   const nameReviewSubs = useMemo(
     () => submissions.filter((s) => s.name_needs_review || s.student_id === null),
@@ -125,12 +136,50 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
     return () => window.removeEventListener('keydown', handler)
   })
 
+  const duplicateSubmissionBanner = dupSubGroups.length > 0 && (
+    <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900 space-y-2">
+      <div className="font-semibold flex items-center gap-1.5">
+        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+        重复交卷提醒：以下学生在本场考试有多份答卷（疑似重复拍照或同班重名混判，请点击卷号核对）
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {dupSubGroups.map((grp) => (
+          <div
+            key={grp.student_id}
+            className="inline-flex items-center gap-1.5 bg-white border border-rose-200 rounded-lg px-2.5 py-1"
+          >
+            <span className="font-medium">
+              {grp.student_no ? `${grp.student_no} ` : ''}
+              {grp.name}（{grp.subIds.length} 份）：
+            </span>
+            {grp.subIds.map((id) => {
+              const target = subById.get(id)
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => target && onOpenSheet(target)}
+                  className="text-rose-700 hover:underline font-mono font-semibold"
+                >
+                  #{id}
+                </button>
+              )
+            })}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+
   if (nameReviewSubs.length === 0 && bubbleReviewTasks.length === 0) {
     return (
-      <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center">
-        <CheckCircle2 className="w-12 h-12 text-emerald-500 mx-auto mb-3" />
-        <h3 className="text-lg font-semibold text-slate-900 mb-1">全部待复核项已处理完成！</h3>
-        <p className="text-sm text-slate-500">所有试卷姓名归属与涂卡识别均已确认，可以直接查看学情分析或导出成绩与批改卷。</p>
+      <div className="space-y-4">
+        {duplicateSubmissionBanner}
+        <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center">
+          <CheckCircle2 className="w-12 h-12 text-emerald-500 mx-auto mb-3" />
+          <h3 className="text-lg font-semibold text-slate-900 mb-1">全部待复核项已处理完成！</h3>
+          <p className="text-sm text-slate-500">所有试卷姓名归属与涂卡识别均已确认，可以直接查看学情分析或导出成绩与批改卷。</p>
+        </div>
       </div>
     )
   }
@@ -139,6 +188,8 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
 
   return (
     <div className="space-y-8">
+      {duplicateSubmissionBanner}
+
       {/* Section 1: Name Review */}
       {nameReviewSubs.length > 0 && (
         <section className="space-y-3">
@@ -152,14 +203,58 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {nameReviewSubs.map((sub) => {
               const selectedManual = manualSelectMap[sub.id] || (sub.student_id ? String(sub.student_id) : '')
+              const dupInfo = getSubmissionDuplicateInfo(sub, roster, submissions, dupNameMap, subMap)
+              const confById = new Map(sub.name_candidates.map((c) => [c.student_id, c.confidence]))
+              const candidateButtons = (() => {
+                const seen = new Set<number>()
+                const list: Array<{ student_id: number; student_no: string; name: string; confidence?: number }> = []
+                if (dupInfo.isDupName) {
+                  for (const peer of dupInfo.sameNamePeers) {
+                    seen.add(peer.id)
+                    list.push({
+                      student_id: peer.id,
+                      student_no: peer.student_no,
+                      name: peer.name,
+                      confidence: confById.get(peer.id),
+                    })
+                  }
+                }
+                for (const c of sub.name_candidates) {
+                  if (!seen.has(c.student_id)) {
+                    seen.add(c.student_id)
+                    list.push(c)
+                  }
+                }
+                return list
+              })()
+              const dupNameLabel = dupInfo.sameNamePeers[0]?.name || sub.student_name
+              const otherDupIds = dupInfo.dupSubIds.filter((id) => id !== sub.id)
               return (
-                <div key={sub.id} className="bg-white border border-amber-200 rounded-xl p-4 shadow-xs space-y-3">
+                <div
+                  key={sub.id}
+                  className={`bg-white rounded-xl p-4 shadow-xs space-y-3 border ${
+                    dupInfo.isDupName || dupInfo.isDupSubmission ? 'border-rose-300' : 'border-amber-200'
+                  }`}
+                >
                   <div className="flex items-center justify-between text-xs text-slate-500">
                     <span>试卷 #{sub.id} · 当前识别：{sub.ocr_raw_text || '未识出文字'}</span>
                     <button onClick={() => onOpenSheet(sub)} className="text-emerald-600 hover:underline font-medium">
                       查看整卷
                     </button>
                   </div>
+
+                  {dupInfo.isDupName && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 font-medium">
+                      ⚠️ 同班重名（{dupNameLabel} 共 {dupInfo.sameNamePeers.length} 人）：请对照学号 / 座位号确认归属
+                    </div>
+                  )}
+
+                  {dupInfo.isDupSubmission && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 font-medium">
+                      ⚠️ 重复交卷提醒：该生在本场考试已有 {dupInfo.dupSubIds.length} 份记录（含{' '}
+                      {otherDupIds.map((id) => `#${id}`).join('、')}），疑似重复上传或同班重名
+                    </div>
+                  )}
 
                   {sub.name_crop_url ? (
                     <div className="bg-slate-50 border border-slate-200 rounded-lg p-2 flex items-center justify-center">
@@ -169,22 +264,46 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
                     <div className="text-xs text-slate-400 bg-slate-50 p-3 rounded-lg">未配置姓名裁剪区域</div>
                   )}
 
-                  {sub.name_candidates.length > 0 && (
+                  {candidateButtons.length > 0 && (
                     <div>
-                      <div className="text-xs text-slate-500 mb-1.5">推荐匹配学生（点击直接归属）：</div>
+                      <div className="text-xs text-slate-500 mb-1.5">
+                        {dupInfo.isDupName ? '重名与候选学生（请核对学号后一键指派）：' : '推荐匹配学生（点击直接归属）：'}
+                      </div>
                       <div className="flex flex-wrap gap-2">
-                        {sub.name_candidates.map((cand) => (
-                          <button
-                            key={cand.student_id}
-                            disabled={busyKey === `name-${sub.id}`}
-                            onClick={() => assignStudent(sub.id, cand.student_id)}
-                            className="px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-medium transition"
-                          >
-                            {cand.student_no ? `${cand.student_no} ` : ''}
-                            {cand.name}
-                            <span className="ml-1.5 text-emerald-600">({Math.round(cand.confidence * 100)}%)</span>
-                          </button>
-                        ))}
+                        {candidateButtons.map((cand) => {
+                          const alreadySubmitted = dupInfo.otherAssignedIds.has(cand.student_id)
+                          return (
+                            <button
+                              key={cand.student_id}
+                              disabled={busyKey === `name-${sub.id}`}
+                              onClick={() => assignStudent(sub.id, cand.student_id)}
+                              className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition inline-flex items-center gap-1.5 ${
+                                alreadySubmitted
+                                  ? 'border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900'
+                                  : 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900'
+                              }`}
+                            >
+                              <span>
+                                {cand.student_no ? `${cand.student_no} ` : '无学号 '}
+                                {cand.name}
+                              </span>
+                              {cand.confidence !== undefined && (
+                                <span className="opacity-75">({Math.round(cand.confidence * 100)}%)</span>
+                              )}
+                              {dupInfo.isDupName && (
+                                <span
+                                  className={`px-1.5 py-0.2 rounded text-[10px] font-semibold ${
+                                    alreadySubmitted
+                                      ? 'bg-amber-200/80 text-amber-900'
+                                      : 'bg-emerald-200/80 text-emerald-900'
+                                  }`}
+                                >
+                                  {alreadySubmitted ? '已交' : '未交'}
+                                </span>
+                              )}
+                            </button>
+                          )
+                        })}
                       </div>
                     </div>
                   )}
@@ -196,12 +315,18 @@ export const ReviewQueue: React.FC<Props> = ({ submissions, roster, onUpdated, o
                       className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-sm bg-white"
                     >
                       <option value="">-- 从班级花名册手动选择 --</option>
-                      {roster.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.student_no ? `${s.student_no} - ` : ''}
-                          {s.name}
-                        </option>
-                      ))}
+                      {roster.map((s) => {
+                        const isDup = dupNameMap.has((s.name || '').trim())
+                        const isAssigned = dupInfo.otherAssignedIds.has(s.id)
+                        const tags = [isDup ? '重名' : '', isAssigned ? '已交' : ''].filter(Boolean).join('/')
+                        return (
+                          <option key={s.id} value={s.id}>
+                            {s.student_no ? `${s.student_no} - ` : ''}
+                            {s.name}
+                            {tags ? ` (${tags})` : ''}
+                          </option>
+                        )
+                      })}
                     </select>
                     <button
                       disabled={!selectedManual || busyKey === `name-${sub.id}`}

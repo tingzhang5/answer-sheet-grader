@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react'
-import { ClipboardPaste, FileSpreadsheet, Plus, Trash2, UserPlus, Users } from 'lucide-react'
+import React, { useEffect, useMemo, useState } from 'react'
+import { AlertTriangle, ClipboardPaste, FileSpreadsheet, Plus, Trash2, UserPlus, Users } from 'lucide-react'
 import { api } from '../api'
 import type { ClassItem, StudentItem } from '../types'
+import { getDuplicateNameMap } from '../utils/rosterWarnings'
 
 export const ClassesPage: React.FC = () => {
   const [classes, setClasses] = useState<ClassItem[]>([])
@@ -27,9 +28,10 @@ export const ClassesPage: React.FC = () => {
     }
   }
 
-  const loadStudents = async (cid: number) => {
+  const loadStudents = async (cid: number): Promise<StudentItem[]> => {
     const list = await api.listStudents(cid)
     setStudents(list)
+    return list
   }
 
   useEffect(() => {
@@ -75,13 +77,22 @@ export const ClassesPage: React.FC = () => {
     await Promise.all([loadStudents(activeClassId), loadClasses(activeClassId)])
   }
 
+  const dupNameMap = useMemo(() => getDuplicateNameMap(students), [students])
+
+  const formatImportNotice = (prefix: string, list: StudentItem[]) => {
+    const dups = getDuplicateNameMap(list)
+    if (dups.size === 0) return prefix
+    const names = Array.from(dups.keys()).slice(0, 5).join('、')
+    return `${prefix}（检测到同班重名：${names}，建议补全区分学号）`
+  }
+
   const handlePasteImport = async () => {
     if (!activeClassId || !pasteText.trim()) return
     const res = await api.importStudentsText(activeClassId, pasteText)
     setShowPasteModal(false)
     setPasteText('')
-    setNotice(`成功导入 ${res.imported} 名学生`)
-    await Promise.all([loadStudents(activeClassId), loadClasses(activeClassId)])
+    const [updatedList] = await Promise.all([loadStudents(activeClassId), loadClasses(activeClassId)])
+    setNotice(formatImportNotice(`成功导入 ${res.imported} 名学生`, updatedList))
   }
 
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -89,8 +100,8 @@ export const ClassesPage: React.FC = () => {
     if (!file || !activeClassId) return
     try {
       const res = await api.importStudentsFile(activeClassId, file)
-      setNotice(`从文件成功导入 ${res.imported} 名学生`)
-      await Promise.all([loadStudents(activeClassId), loadClasses(activeClassId)])
+      const [updatedList] = await Promise.all([loadStudents(activeClassId), loadClasses(activeClassId)])
+      setNotice(formatImportNotice(`从文件成功导入 ${res.imported} 名学生`, updatedList))
     } catch (err: any) {
       setNotice(err.message || '导入失败')
     } finally {
@@ -239,6 +250,20 @@ export const ClassesPage: React.FC = () => {
                 </button>
               </form>
 
+              {dupNameMap.size > 0 && (
+                <div className="mx-5 mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="font-semibold">
+                      检测到同班重名学生（{Array.from(dupNameMap.entries()).map(([nm, list]) => `${nm} ${list.length}人`).join('、')}）
+                    </div>
+                    <div className="text-amber-800">
+                      批阅时若卷面未写学号/座位号，系统会强制拦截并要求人工核对；建议为重名学生补全唯一学号以便自动区分。
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {students.length === 0 ? (
                 <div className="p-10 text-center text-sm text-slate-400">
                   暂无学生名单，可直接点击右上角「粘贴名单导入」或「Excel / CSV 导入」
@@ -255,21 +280,49 @@ export const ClassesPage: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {students.map((stu, idx) => (
-                        <tr key={stu.id} className="hover:bg-slate-50">
-                          <td className="px-5 py-2 text-slate-400 text-xs">{idx + 1}</td>
-                          <td className="px-5 py-2 font-mono text-slate-700">{stu.student_no || '-'}</td>
-                          <td className="px-5 py-2 font-medium text-slate-900">{stu.name}</td>
-                          <td className="px-5 py-2 text-right">
-                            <button
-                              onClick={() => handleDeleteStudent(stu.id)}
-                              className="text-xs text-rose-600 hover:underline"
-                            >
-                              删除
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                      {students.map((stu, idx) => {
+                        const samePeers = dupNameMap.get(stu.name.trim()) || []
+                        const isDupName = samePeers.length > 1
+                        const stuNoClean = (stu.student_no || '').trim()
+                        const hasDupNo =
+                          isDupName &&
+                          Boolean(stuNoClean) &&
+                          samePeers.filter((p) => (p.student_no || '').trim() === stuNoClean).length > 1
+                        return (
+                          <tr key={stu.id} className="hover:bg-slate-50">
+                            <td className="px-5 py-2 text-slate-400 text-xs">{idx + 1}</td>
+                            <td className="px-5 py-2 font-mono text-slate-700">
+                              <span>{stu.student_no || '-'}</span>
+                              {isDupName && !stuNoClean && (
+                                <span className="ml-2 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-sans text-[11px] font-medium">
+                                  缺学号
+                                </span>
+                              )}
+                              {hasDupNo && (
+                                <span className="ml-2 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-sans text-[11px] font-medium">
+                                  学号重复
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-5 py-2 font-medium text-slate-900">
+                              <span>{stu.name}</span>
+                              {isDupName && (
+                                <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-medium">
+                                  重名 ({samePeers.length}人)
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-5 py-2 text-right">
+                              <button
+                                onClick={() => handleDeleteStudent(stu.id)}
+                                className="text-xs text-rose-600 hover:underline"
+                              >
+                                删除
+                              </button>
+                            </td>
+                          </tr>
+                        )
+                      })}
                     </tbody>
                   </table>
                 </div>

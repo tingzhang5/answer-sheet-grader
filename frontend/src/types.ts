@@ -191,6 +191,7 @@ export interface SettingsPayload {
   omr_fill_threshold: number;
   omr_low_threshold: number;
   omr_margin_threshold: number;
+  homework_refine_bbox: boolean;
 }
 
 export interface TestAiResponse {

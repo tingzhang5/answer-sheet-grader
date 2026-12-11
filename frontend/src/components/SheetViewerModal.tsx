@@ -1,19 +1,34 @@
-import React, { useState } from 'react'
-import { Sparkles, Trash2, X } from 'lucide-react'
+import React, { useMemo, useRef, useState } from 'react'
+import { Check, Move, Sparkles, Trash2, X } from 'lucide-react'
 import { api } from '../api'
 import type { SubmissionItem } from '../types'
+import {
+  getDuplicateNameMap,
+  getStudentSubmissionMap,
+  getSubmissionDuplicateInfo,
+} from '../utils/rosterWarnings'
 
 interface Props {
   submission: SubmissionItem
   roster: Array<{ id: number; student_no: string; name: string }>
+  submissions?: SubmissionItem[]
   onClose: () => void
   onUpdated: (sub: SubmissionItem) => void
   onDeleted: (id: number) => void
 }
 
+type BoxDragState = {
+  qNo: number
+  kind: 'move' | 'resize'
+  startX: number
+  startY: number
+  orig: [number, number, number, number]
+}
+
 export const SheetViewerModal: React.FC<Props> = ({
   submission,
   roster,
+  submissions = [],
   onClose,
   onUpdated,
   onDeleted,
@@ -26,6 +41,91 @@ export const SheetViewerModal: React.FC<Props> = ({
   const [editingQ, setEditingQ] = useState<number | null>(null)
   const [scoreDraft, setScoreDraft] = useState<string>('')
   const [aiMessage, setAiMessage] = useState('')
+  const [editingBoxes, setEditingBoxes] = useState(false)
+  const [boxDraft, setBoxDraft] = useState<Record<number, [number, number, number, number]>>({})
+  const [boxDrag, setBoxDrag] = useState<BoxDragState | null>(null)
+  const stageRef = useRef<HTMLDivElement | null>(null)
+
+  const dupNameMap = useMemo(() => getDuplicateNameMap(roster), [roster])
+  const subMap = useMemo(() => getStudentSubmissionMap(submissions), [submissions])
+  const dupInfo = useMemo(
+    () => getSubmissionDuplicateInfo(submission, roster, submissions, dupNameMap, subMap),
+    [submission, roster, submissions, dupNameMap, subMap],
+  )
+
+  const hasHomeworkBoxes =
+    submission.alignment_status === 'ai_direct' ||
+    submission.answers.some((a) => Array.isArray(a.bbox) && a.bbox.length === 4)
+
+  const startEditingBoxes = () => {
+    const initial: Record<number, [number, number, number, number]> = {}
+    for (const a of submission.answers) {
+      if (Array.isArray(a.bbox) && a.bbox.length === 4) {
+        initial[a.question_no] = [a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]]
+      }
+    }
+    setBoxDraft(initial)
+    setEditingBoxes(true)
+  }
+
+  const getNormPt = (e: React.PointerEvent<HTMLElement>) => {
+    const el = stageRef.current
+    if (!el) return { x: 0, y: 0 }
+    const rect = el.getBoundingClientRect()
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+    }
+  }
+
+  const onBoxPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    qNo: number,
+    kind: 'move' | 'resize',
+  ) => {
+    e.stopPropagation()
+    const orig = boxDraft[qNo]
+    if (!orig) return
+    const pt = getNormPt(e)
+    stageRef.current?.setPointerCapture(e.pointerId)
+    setBoxDrag({ qNo, kind, startX: pt.x, startY: pt.y, orig })
+  }
+
+  const onStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!boxDrag) return
+    const pt = getNormPt(e)
+    const dx = pt.x - boxDrag.startX
+    const dy = pt.y - boxDrag.startY
+    const [ox, oy, ow, oh] = boxDrag.orig
+    let next: [number, number, number, number]
+    if (boxDrag.kind === 'move') {
+      const nx = Math.max(0, Math.min(1 - ow, ox + dx))
+      const ny = Math.max(0, Math.min(1 - oh, oy + dy))
+      next = [nx, ny, ow, oh]
+    } else {
+      const nw = Math.max(0.015, Math.min(1 - ox, ow + dx))
+      const nh = Math.max(0.015, Math.min(1 - oy, oh + dy))
+      next = [ox, oy, nw, nh]
+    }
+    setBoxDraft((prev) => ({ ...prev, [boxDrag.qNo]: next }))
+  }
+
+  const onStagePointerUp = () => {
+    setBoxDrag(null)
+  }
+
+  const handleSaveBoxes = async () => {
+    setBusy(true)
+    try {
+      const updated = await api.overrideSubmission(submission.id, { bbox_overrides: boxDraft })
+      onUpdated(updated)
+      setEditingBoxes(false)
+      setImgMode('annotated')
+      setAiMessage('已更新红绿框位置')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const handleAssignStudent = async (sid: string) => {
     setSelectedStudentId(sid)
@@ -132,29 +232,119 @@ export const SheetViewerModal: React.FC<Props> = ({
         <div className="flex-1 overflow-hidden grid grid-cols-1 lg:grid-cols-12">
           {/* Left Image Area */}
           <div className="lg:col-span-8 bg-slate-100 flex flex-col overflow-hidden border-r border-slate-200">
-            <div className="flex items-center justify-between px-4 py-2 bg-white border-b border-slate-200 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-white border-b border-slate-200 text-xs">
               <div className="flex items-center gap-1">
-                <button
-                  onClick={() => setImgMode('annotated')}
-                  className={`px-3 py-1 rounded-md font-medium ${
-                    imgMode === 'annotated' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  红绿批改标记图
-                </button>
-                <button
-                  onClick={() => setImgMode('aligned')}
-                  className={`px-3 py-1 rounded-md font-medium ${
-                    imgMode === 'aligned' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  纠偏后原图
-                </button>
+                {!editingBoxes ? (
+                  <>
+                    <button
+                      onClick={() => setImgMode('annotated')}
+                      className={`px-3 py-1 rounded-md font-medium ${
+                        imgMode === 'annotated' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      红绿批改标记图
+                    </button>
+                    <button
+                      onClick={() => setImgMode('aligned')}
+                      className={`px-3 py-1 rounded-md font-medium ${
+                        imgMode === 'aligned' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      纠偏后原图
+                    </button>
+                    {hasHomeworkBoxes && (
+                      <button
+                        type="button"
+                        onClick={startEditingBoxes}
+                        className="ml-2 inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 font-medium"
+                      >
+                        <Move className="w-3.5 h-3.5" />
+                        微调红绿框
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="text-emerald-800 font-semibold">拖动方框可移动位置，拖动右下角圆点可缩放大小</span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleSaveBoxes}
+                      className="inline-flex items-center gap-1 px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-medium"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      保存框位
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setEditingBoxes(false)}
+                      className="px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
               </div>
               {aiMessage && <span className="text-purple-700 font-medium">{aiMessage}</span>}
             </div>
             <div className="flex-1 overflow-auto p-4 flex items-start justify-center">
-              <img src={imgSrc} alt="答题卡批改图" className="max-w-full rounded-lg shadow" />
+              {editingBoxes ? (
+                <div
+                  ref={stageRef}
+                  onPointerMove={onStagePointerMove}
+                  onPointerUp={onStagePointerUp}
+                  className="relative inline-block select-none max-w-full"
+                >
+                  <img
+                    src={`${submission.aligned_image_url || submission.raw_image_url}?v=${encodeURIComponent(submission.updated_at)}`}
+                    alt="微调红绿框底图"
+                    className="max-w-full rounded-lg shadow block pointer-events-none"
+                    draggable={false}
+                  />
+                  {submission.answers.map((ans) => {
+                    const box = boxDraft[ans.question_no]
+                    if (!box) return null
+                    const [bx, by, bw, bh] = box
+                    const colorCls = ans.needs_review
+                      ? 'border-amber-500 bg-amber-500/15 text-amber-800'
+                      : ans.is_correct
+                        ? 'border-emerald-600 bg-emerald-500/15 text-emerald-800'
+                        : 'border-rose-600 bg-rose-500/15 text-rose-800'
+                    const badgeCls = ans.needs_review
+                      ? 'bg-amber-500'
+                      : ans.is_correct
+                        ? 'bg-emerald-600'
+                        : 'bg-rose-600'
+                    return (
+                      <div
+                        key={ans.question_no}
+                        onPointerDown={(e) => onBoxPointerDown(e, ans.question_no, 'move')}
+                        style={{
+                          left: `${bx * 100}%`,
+                          top: `${by * 100}%`,
+                          width: `${bw * 100}%`,
+                          height: `${bh * 100}%`,
+                        }}
+                        className={`absolute border-2 rounded-md cursor-move z-20 ${colorCls}`}
+                      >
+                        <span
+                          className={`absolute -top-5 left-0 px-1.5 py-0.5 rounded text-[10px] font-bold text-white whitespace-nowrap pointer-events-none shadow-xs ${badgeCls}`}
+                        >
+                          Q{ans.question_label || ans.question_no}
+                        </span>
+                        <div
+                          onPointerDown={(e) => onBoxPointerDown(e, ans.question_no, 'resize')}
+                          className={`absolute -right-1.5 -bottom-1.5 w-3.5 h-3.5 rounded-full border-2 border-white cursor-nwse-resize shadow ${badgeCls}`}
+                          title="拖拽调整框大小"
+                        />
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <img src={imgSrc} alt="答题卡批改图" className="max-w-full rounded-lg shadow" />
+              )}
             </div>
           </div>
 
@@ -175,13 +365,30 @@ export const SheetViewerModal: React.FC<Props> = ({
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               >
                 <option value="">-- 未匹配学生 --</option>
-                {roster.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.student_no ? `${s.student_no} - ` : ''}
-                    {s.name}
-                  </option>
-                ))}
+                {roster.map((s) => {
+                  const isDup = dupNameMap.has((s.name || '').trim())
+                  const isAssigned = dupInfo.otherAssignedIds.has(s.id)
+                  const tags = [isDup ? '重名' : '', isAssigned ? '已交' : ''].filter(Boolean).join('/')
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {s.student_no ? `${s.student_no} - ` : ''}
+                      {s.name}
+                      {tags ? ` (${tags})` : ''}
+                    </option>
+                  )
+                })}
               </select>
+              {dupInfo.isDupName && (
+                <div className="text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-lg px-2.5 py-1.5">
+                  ⚠️ 同班重名（{dupInfo.sameNamePeers[0]?.name} 共 {dupInfo.sameNamePeers.length} 人）：请核对学号归属
+                </div>
+              )}
+              {dupInfo.isDupSubmission && (
+                <div className="text-xs bg-rose-50 border border-rose-200 text-rose-800 rounded-lg px-2.5 py-1.5">
+                  ⚠️ 重复交卷提醒：该生本场已有 {dupInfo.dupSubIds.length} 份记录（
+                  {dupInfo.dupSubIds.map((id) => `#${id}`).join('、')}）
+                </div>
+              )}
             </div>
 
             {submission.warning_message && (
@@ -239,6 +446,20 @@ export const SheetViewerModal: React.FC<Props> = ({
                       </div>
                       {ans.ai_comment && (
                         <div className="text-[11px] text-purple-700 mt-1 leading-snug">{ans.ai_comment}</div>
+                      )}
+                      {editingBoxes && !boxDraft[ans.question_no] && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBoxDraft((prev) => ({
+                              ...prev,
+                              [ans.question_no]: [0.35, Math.min(0.88, 0.15 + ans.question_no * 0.06), 0.08, 0.045],
+                            }))
+                          }
+                          className="mt-1.5 text-[11px] px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                        >
+                          + 添加此题红绿框
+                        </button>
                       )}
                       {isEditing && isSubjective && (
                         <div className="flex flex-wrap items-center gap-1.5 mt-2 pt-2 border-t border-slate-200/70">

@@ -559,6 +559,10 @@ def crop_homework_bbox(img_bgr: np.ndarray, bbox: list[float]) -> np.ndarray | N
     return crop
 
 
+def _rects_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int], pad: int = 3) -> bool:
+    return not (a[2] + pad <= b[0] or b[2] + pad <= a[0] or a[3] + pad <= b[1] or b[3] + pad <= a[1])
+
+
 def render_annotated_homework(
     img_bgr: np.ndarray,
     answers: list[AnswerResultItem],
@@ -568,16 +572,26 @@ def render_annotated_homework(
     correct_count: int,
     total_questions: int,
 ) -> np.ndarray:
-    """Draw red/green grading boxes, score badges, and top-right summary stamp onto a homework photo."""
+    """Draw clean rounded red/green grading boxes, anti-overlap score badges, and top-right summary stamp."""
     pil_img = Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(pil_img, "RGBA")
     w, h = pil_img.size
     scale = max(0.75, min(1.5, w / 1200.0))
 
-    font_tag = _load_font(int(17 * scale))
+    font_tag = _load_font(int(16 * scale))
     font_title = _load_font(int(20 * scale))
     font_score = _load_font(int(30 * scale))
     font_sub = _load_font(int(15 * scale))
+
+    # Top-right score stamp geometry reserved upfront so answer badges avoid colliding with it
+    card_w = int(290 * scale)
+    card_h = int(112 * scale)
+    margin = int(18 * scale)
+    rx2 = w - margin
+    ry1 = margin
+    rx1 = max(margin, rx2 - card_w)
+    ry2 = ry1 + card_h
+    placed_rects: list[tuple[int, int, int, int]] = [(rx1, ry1, rx2, ry2)]
 
     unboxed_tags: list[tuple[str, tuple[int, int, int]]] = []
 
@@ -606,31 +620,57 @@ def render_annotated_homework(
             x2 = min(w - 2, int(round((bx + bw) * w)))
             y2 = min(h - 2, int(round((by + bh) * h)))
             if x2 > x1 + 4 and y2 > y1 + 4:
-                draw.rectangle([(x1, y1), (x2, y2)], outline=rgb + (235,), fill=rgb + (24,), width=max(2, int(2.5 * scale)))
-                # Place badge cleanly to the right or just above box
-                tw_approx = int(len(tag_text) * 11 * scale + 14 * scale)
-                tx = x2 + int(6 * scale) if x2 + tw_approx + 8 < w else max(4, x1)
-                ty = y1 if x2 + tw_approx + 8 < w else max(4, y1 - int(24 * scale))
                 draw.rounded_rectangle(
-                    [(tx, ty), (min(w - 4, tx + tw_approx), min(h - 4, ty + int(24 * scale)))],
+                    [(x1, y1), (x2, y2)],
+                    radius=max(3, int(6 * scale)),
+                    outline=rgb + (238,),
+                    fill=rgb + (18,),
+                    width=max(2, int(2 * scale)),
+                )
+
+                tb = draw.textbbox((0, 0), tag_text, font=font_tag)
+                tag_w = int((tb[2] - tb[0]) + 14 * scale)
+                tag_h = int((tb[3] - tb[1]) + 10 * scale)
+                gap = max(4, int(6 * scale))
+
+                candidates = [
+                    (x2 + gap, y1, x2 + gap + tag_w, y1 + tag_h),  # right
+                    (x1, y1 - gap - tag_h, x1 + tag_w, y1 - gap),  # above
+                    (x1, y2 + gap, x1 + tag_w, y2 + gap + tag_h),  # below
+                    (x1 - gap - tag_w, y1, x1 - gap, y1 + tag_h),  # left
+                ]
+                chosen: tuple[int, int, int, int] | None = None
+                for cand in candidates:
+                    cx1, cy1, cx2, cy2 = cand
+                    if cx1 >= 4 and cy1 >= 4 and cx2 <= w - 4 and cy2 <= h - 4:
+                        if not any(_rects_overlap(cand, r) for r in placed_rects):
+                            chosen = cand
+                            break
+
+                if chosen is None:
+                    # Fallback: clamp right or above and nudge downward if needed
+                    fx1 = min(w - 4 - tag_w, max(4, x2 + gap if x2 + gap + tag_w <= w - 4 else x1))
+                    fy1 = max(4, min(h - 4 - tag_h, y1))
+                    for step in range(4):
+                        trial = (fx1, min(h - 4 - tag_h, fy1 + step * (tag_h + 3)), fx1 + tag_w, min(h - 4, fy1 + tag_h + step * (tag_h + 3)))
+                        if not any(_rects_overlap(trial, r) for r in placed_rects):
+                            chosen = trial
+                            break
+                    if chosen is None:
+                        chosen = (fx1, fy1, min(w - 4, fx1 + tag_w), min(h - 4, fy1 + tag_h))
+
+                placed_rects.append(chosen)
+                draw.rounded_rectangle(
+                    [(chosen[0], chosen[1]), (chosen[2], chosen[3])],
                     radius=int(5 * scale),
-                    fill=(255, 255, 255, 228),
+                    fill=(255, 255, 255, 236),
                     outline=rgb + (235,),
                     width=max(1, int(1.5 * scale)),
                 )
-                draw.text((tx + int(6 * scale), ty + int(2 * scale)), tag_text, fill=rgb + (255,), font=font_tag)
+                draw.text((chosen[0] + int(7 * scale), chosen[1] + int(3 * scale)), tag_text, fill=rgb + (255,), font=font_tag)
                 continue
 
         unboxed_tags.append((tag_text, rgb))
-
-    # Top-right score stamp
-    card_w = int(290 * scale)
-    card_h = int(112 * scale)
-    margin = int(18 * scale)
-    rx2 = w - margin
-    ry1 = margin
-    rx1 = max(margin, rx2 - card_w)
-    ry2 = ry1 + card_h
 
     draw.rounded_rectangle(
         [(rx1, ry1), (rx2, ry2)],

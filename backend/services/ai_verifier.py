@@ -10,15 +10,64 @@ import numpy as np
 
 from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock, NameCandidate
 from backend.services.image_utils import encode_image_jpeg_bytes
-from backend.services.ocr_engine import match_student_to_roster
+from backend.services.ocr_engine import (
+    find_same_name_peers,
+    has_unique_student_no_match,
+    match_student_to_roster,
+)
 from backend.services.omr_engine import crop_labeled_block
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 
+def _has_duplicate_names(roster: list[dict[str, Any]]) -> list[str]:
+    counts: dict[str, int] = {}
+    for stu in roster:
+        nm = str(stu.get("name", "")).strip()
+        if nm:
+            counts[nm] = counts.get(nm, 0) + 1
+    return sorted([nm for nm, cnt in counts.items() if cnt > 1])
+
+
+def _resolve_ai_student_match(
+    raw_text: str,
+    ai_name: str,
+    ai_no: str,
+    ai_conf: float,
+    roster: list[dict[str, Any]],
+    assigned_student_ids: set[int],
+) -> tuple[int | None, float, str, list[NameCandidate], bool]:
+    """Match AI-extracted name/no against roster while preventing silent auto-confirm on ambiguous duplicate names."""
+    combined_query = " ".join(p for p in (ai_name, raw_text) if p)
+    if not combined_query:
+        return None, 0.0, "", [], True
+
+    raw_source = raw_text or ""
+    best_id, match_conf, candidates, needs_review = match_student_to_roster(
+        combined_query,
+        roster,
+        assigned_student_ids,
+        explicit_no=ai_no,
+        raw_source_text=raw_source,
+    )
+
+    if best_id is not None and ai_name:
+        matched_stu = next((s for s in roster if int(s["id"]) == best_id), None)
+        if matched_stu and str(matched_stu.get("name", "")).strip() == ai_name and ai_conf >= 0.75:
+            final_conf = round(max(match_conf, min(0.99, ai_conf)), 3)
+            peers = find_same_name_peers(ai_name, roster)
+            ambiguous_dup = len(peers) > 1 and has_unique_student_no_match(peers, raw_source, ai_no) is None
+            needs_review = ambiguous_dup or (best_id in assigned_student_ids) or (final_conf < 0.78)
+            if candidates:
+                candidates[0].confidence = final_conf
+            return best_id, final_conf, raw_text or ai_name, candidates, needs_review
+
+    return best_id, match_conf, raw_text or combined_query, candidates, needs_review
+
+
 def _extract_json_object(text: str) -> dict[str, Any]:
-    """Extract the first valid JSON object from raw model output (tolerating code fences)."""
-    raw = text.strip()
+    """Extract the first valid JSON object from raw model output (tolerating thinking tags and code fences)."""
+    raw = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL)
     if fence:
         raw = fence.group(1).strip()
@@ -34,7 +83,7 @@ def _extract_json_object(text: str) -> dict[str, Any]:
 
 def _build_gemini_endpoint(base_url: str, model: str, api_key: str) -> str:
     base = (base_url or DEFAULT_GEMINI_BASE_URL).strip().rstrip("/")
-    clean_model = model.strip() or "gemini-2.5-flash"
+    clean_model = model.strip() or "gemini-3.5-flash-lite"
     if clean_model.startswith("models/"):
         clean_model = clean_model[len("models/") :]
     return f"{base}/models/{clean_model}:generateContent?key={api_key.strip()}"
@@ -62,7 +111,7 @@ def call_vision_model_json(
     provider = settings.get("ai_provider", "disabled")
     api_key = settings.get("ai_api_key", "").strip()
     base_url = settings.get("ai_base_url", "").strip()
-    model = settings.get("ai_model", "").strip() or "gemini-2.5-flash"
+    model = settings.get("ai_model", "").strip() or "gemini-3.5-flash-lite"
 
     if provider == "disabled":
         raise RuntimeError("未启用视觉大模型")
@@ -106,9 +155,10 @@ def call_vision_model_json(
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             }
-            payload = {
+            payload: dict[str, Any] = {
                 "model": model,
                 "temperature": 0.1,
+                "response_format": {"type": "json_object"},
                 "messages": [
                     {
                         "role": "user",
@@ -123,8 +173,19 @@ def call_vision_model_json(
                 ],
             }
             resp = client.post(url, headers=headers, json=payload)
+            if resp.status_code in (400, 422) and "response_format" in payload:
+                retry_payload = dict(payload)
+                retry_payload.pop("response_format", None)
+                if "temperature" in resp.text.lower():
+                    retry_payload.pop("temperature", None)
+                resp = client.post(url, headers=headers, json=retry_payload)
             if resp.status_code >= 400:
-                raise RuntimeError(f"接口请求失败 ({resp.status_code}): {resp.text[:300]}")
+                err_msg = f"接口请求失败 ({resp.status_code}): {resp.text[:300]}"
+                if "volces.com" in url:
+                    err_msg += "（提示：火山方舟请确认已开通对应视觉模型，或将模型名称改为方舟控制台的接入点 ID ep-xxxx）"
+                elif "dashscope.aliyuncs.com" in url and resp.status_code in (401, 403):
+                    err_msg += "（提示：请检查阿里云百炼 API Key 及对应视觉模型是否已开通）"
+                raise RuntimeError(err_msg)
             data = resp.json()
             choices = data.get("choices") or []
             if not choices:
@@ -200,13 +261,21 @@ def ai_recognize_student(
 
     roster_lines = [f"{s['student_no'] or '-'} {s['name']}" for s in roster[:120]]
     roster_text = "\n".join(roster_lines) if roster_lines else "(暂无花名册)"
+    dup_names = _has_duplicate_names(roster)
+    dup_hint = (
+        f"\n特别注意：班级花名册存在同班重名（{'、'.join(dup_names[:10])}），若图中未写学号/座位号请务必将 student_no 留空，切勿猜测。"
+        if dup_names
+        else ""
+    )
     prompt = (
         "你是一位正在批阅试卷的阅卷老师助手。请仔细辨认图中手写的学生姓名、座位号或学号/准考证号，"
         "并对照下方班级花名册找出最匹配的学生。\n"
-        f"班级花名册：\n{roster_text}\n\n"
+        f"班级花名册：\n{roster_text}{dup_hint}\n\n"
         "请严格返回 JSON 对象（不要有多余解释）：\n"
-        '{"raw_text": "图中手写识别原文", "student_name": "匹配到的花名册姓名或空字符串", '
-        '"student_no": "匹配到的学号或空字符串", "confidence": 0.95}'
+        '{"raw_text": "图中真实看到的手写姓名、学号或座位号原文（原样抄录，未写则空字符串）", '
+        '"student_name": "匹配到的花名册姓名或空字符串", '
+        '"student_no": "仅填写图中真实写出的学号/座位号；未写则必须留空，禁止从花名册猜测补填", '
+        '"confidence": 0.95}'
     )
 
     parsed, _ = call_vision_model_json(name_crop_bgr, prompt, settings)
@@ -218,22 +287,7 @@ def ai_recognize_student(
     except (TypeError, ValueError):
         ai_conf = 0.0
 
-    combined_query = " ".join(p for p in (ai_name, ai_no, raw_text) if p)
-    best_id, match_conf, candidates, needs_review = match_student_to_roster(
-        combined_query, roster, assigned_student_ids
-    )
-
-    # Boost match confidence when AI returned an exact roster name
-    if best_id is not None and ai_name:
-        matched_stu = next((s for s in roster if int(s["id"]) == best_id), None)
-        if matched_stu and matched_stu["name"] == ai_name and ai_conf >= 0.75:
-            final_conf = round(max(match_conf, min(0.99, ai_conf)), 3)
-            needs_review = best_id in assigned_student_ids or final_conf < 0.78
-            if candidates:
-                candidates[0].confidence = final_conf
-            return best_id, final_conf, raw_text or ai_name, candidates, needs_review
-
-    return best_id, match_conf, raw_text or combined_query, candidates, needs_review
+    return _resolve_ai_student_match(raw_text, ai_name, ai_no, ai_conf, roster, assigned_student_ids)
 
 
 def ai_verify_questions(
@@ -393,8 +447,17 @@ def apply_ai_bubble_results(
     return updated
 
 
-def _normalize_bbox(raw_bbox: Any) -> list[float]:
-    """Normalize a [x, y, w, h] bounding box into [0..1] floats, handling 0..1000 scale."""
+def _uses_xyxy_box_format(settings: dict[str, str]) -> bool:
+    """Gemini native boxes use [ymin, xmin, ymax, xmax]; Chinese/OpenAI vision models use [xmin, ymin, xmax, ymax]."""
+    provider = (settings.get("ai_provider") or "").strip().lower()
+    model = (settings.get("ai_model") or "").strip().lower()
+    if provider == "gemini" or "gemini" in model:
+        return False
+    return True
+
+
+def _normalize_bbox(raw_bbox: Any, img_w: int = 0, img_h: int = 0) -> list[float]:
+    """Normalize a [x, y, w, h] bounding box into [0..1] floats, handling 0..1000 and pixel scales."""
     if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 4:
         return []
     try:
@@ -403,16 +466,76 @@ def _normalize_bbox(raw_bbox: Any) -> list[float]:
         return []
     if any(v < 0 for v in vals):
         return []
-    if any(v > 1.0 for v in vals):
+    if any(v > 1000.0 for v in vals) and img_w > 0 and img_h > 0:
+        vals = [vals[0] / float(img_w), vals[1] / float(img_h), vals[2] / float(img_w), vals[3] / float(img_h)]
+    elif any(v > 1.0 for v in vals):
         vals = [v / 1000.0 for v in vals]
     x, y, w, h = vals
     x = max(0.0, min(0.98, x))
     y = max(0.0, min(0.98, y))
     w = max(0.0, min(1.0 - x, w))
     h = max(0.0, min(1.0 - y, h))
-    if w < 0.01 or h < 0.008:
+    if w < 0.008 or h < 0.008 or (w > 0.92 and h > 0.85):
         return []
     return [round(x, 4), round(y, 4), round(w, 4), round(h, 4)]
+
+
+def _parse_box_2d(raw_box: Any, order: str = "yxyx", img_w: int = 0, img_h: int = 0) -> list[float]:
+    """
+    Convert native corner box (Gemini yxyx [ymin, xmin, ymax, xmax] or Chinese/OpenAI xyxy [xmin, ymin, xmax, ymax])
+    from 0..1000, 0..1, or pixel coordinates into normalized [x, y, w, h] floats.
+    """
+    if not isinstance(raw_box, (list, tuple)) or len(raw_box) != 4:
+        return []
+    try:
+        vals = [float(v) for v in raw_box]
+    except (TypeError, ValueError):
+        return []
+    if any(v < 0 for v in vals):
+        return []
+    if any(v > 1000.0 for v in vals) and img_w > 0 and img_h > 0:
+        if order == "xyxy":
+            vals = [vals[0] / float(img_w), vals[1] / float(img_h), vals[2] / float(img_w), vals[3] / float(img_h)]
+        else:
+            vals = [vals[0] / float(img_h), vals[1] / float(img_w), vals[2] / float(img_h), vals[3] / float(img_w)]
+    elif any(v > 1.0 for v in vals):
+        vals = [v / 1000.0 for v in vals]
+
+    if order == "xyxy":
+        xmin, ymin, xmax, ymax = vals
+    else:
+        ymin, xmin, ymax, xmax = vals
+    if ymin > ymax:
+        ymin, ymax = ymax, ymin
+    if xmin > xmax:
+        xmin, xmax = xmax, xmin
+    xmin = max(0.0, min(0.99, xmin))
+    ymin = max(0.0, min(0.99, ymin))
+    xmax = max(0.0, min(1.0, xmax))
+    ymax = max(0.0, min(1.0, ymax))
+    w = xmax - xmin
+    h = ymax - ymin
+    if w < 0.008 or h < 0.008 or (w > 0.92 and h > 0.85):
+        return []
+    return [round(xmin, 4), round(ymin, 4), round(w, 4), round(h, 4)]
+
+
+def _extract_item_bbox(
+    ai_item: dict[str, Any],
+    default_order: str = "yxyx",
+    img_w: int = 0,
+    img_h: int = 0,
+) -> list[float]:
+    """Extract normalized [x, y, w, h] favoring explicit `bbox_2d` (xyxy), `box_2d`, then legacy `bbox`."""
+    if "bbox_2d" in ai_item:
+        parsed = _parse_box_2d(ai_item.get("bbox_2d"), order="xyxy", img_w=img_w, img_h=img_h)
+        if parsed:
+            return parsed
+    if "box_2d" in ai_item:
+        parsed = _parse_box_2d(ai_item.get("box_2d"), order=default_order, img_w=img_w, img_h=img_h)
+        if parsed:
+            return parsed
+    return _normalize_bbox(ai_item.get("bbox"), img_w=img_w, img_h=img_h)
 
 
 def ai_extract_answer_key(img_bgr: np.ndarray, settings: dict[str, str]) -> list[dict[str, Any]]:
@@ -497,26 +620,44 @@ def ai_grade_homework_page(
             "结合题目内容给出标准答案并按选择题2分、填空2分、简答4分逐题判分。"
         )
 
+    img_h, img_w = img_bgr.shape[:2]
+    use_xyxy = _uses_xyxy_box_format(settings)
+    box_order = "xyxy" if use_xyxy else "yxyx"
+    if use_xyxy:
+        box_prompt_rule = "6. 请为每道题输出定位坐标 bbox_2d: [xmin, ymin, xmax, ymax]（四个 0~1000 的整数，横坐标在前、纵坐标在后，依次为左、上、右、下边界）：\n"
+        box_example = '"bbox_2d": [250, 135, 310, 185]'
+    else:
+        box_prompt_rule = "6. 请为每道题输出 Gemini 原生定位坐标 box_2d: [ymin, xmin, ymax, xmax]（四个 0~1000 的整数，分别代表上、左、下、右边界）：\n"
+        box_example = '"box_2d": [135, 250, 185, 310]'
+
     subj_hint = f"学科：{subject}。" if subject else ""
+    dup_names = _has_duplicate_names(roster)
+    dup_hint = (
+        f"\n特别注意：班级花名册存在同班重名（{'、'.join(dup_names[:10])}），若图中未写学号/座位号请务必将 student_no 留空，切勿猜测。"
+        if dup_names
+        else ""
+    )
     prompt = (
         f"你是一位经验丰富且严谨的阅卷老师助手。{subj_hint}请仔细批阅图中的学生练习册/手写试卷照片。\n\n"
         f"{key_section}\n\n"
-        f"班级花名册（若图中有手写姓名/学号请匹配）：\n{roster_text}\n\n"
+        f"班级花名册（若图中有手写姓名/学号请匹配）：\n{roster_text}{dup_hint}\n\n"
         "批阅核心要求：\n"
         "1. 忽略印刷下划线以及学生在题干文字上做的阅读划重点下划线；\n"
         "2. 精准识别**涂改/划改**（如把原写的 B 划掉再在旁边写 A）：只取最终保留未划掉的答案，并在 comment 说明“检测到划改”；\n"
         "3. 若手写字迹极度潦草或模棱两可（如 D 与 B 难以辨认），请将 confidence 设为低于 0.75 并设 needs_review 为 true，提醒老师人工复核；\n"
         "4. 选择题(choice)：student_answer 只填最终大写字母（如 \"A\" 或多选 \"AC\"，未写填 \"\"）；\n"
         "5. 填空/主观简答题(blank/subjective)：忠实转录学生作答要点，并严格对照标准答案和评分要点按采分点给分（0 到 满分 之间），在 comment 简洁说明得分/扣分原因；\n"
-        "6. 请为每道题尽量给出学生作答区域在全图中的归一化边界框 bbox: [x, y, w, h]（四个 0~1 之间小数，分别表示左上角 x、y 与宽高）。\n\n"
+        f"{box_prompt_rule}"
+        "   - 选择题必须紧贴括号 ( ) 内的手写字母本身（不要框入上方印刷题干文字或下方选项）；\n"
+        "   - 填空题紧贴横线上的手写填写内容；简答题框住学生的手写作答段落。\n\n"
         "请严格返回 JSON 对象（不要输出额外文字）：\n"
         "{\n"
-        '  "student_raw_text": "图中手写姓名或学号，未写则空字符串",\n'
+        '  "student_raw_text": "图中真实看到的手写姓名、学号或座位号原文（原样抄录，未写则空字符串）",\n'
         '  "student_name": "匹配到的花名册姓名或空字符串",\n'
-        '  "student_no": "匹配到的学号或空字符串",\n'
+        '  "student_no": "仅填写图中真实写出的学号/座位号；未写则必须留空，禁止从花名册猜测补填",\n'
         '  "student_confidence": 0.9,\n'
         '  "results": [\n'
-        '    {"question_no": 1, "question_label": "1", "question_type": "choice", "student_answer": "A", "standard_answer": "A", "max_score": 2, "earned_score": 2, "confidence": 0.92, "needs_review": false, "comment": "检测到划改后选A", "bbox": [0.25, 0.14, 0.12, 0.05]}\n'
+        f'    {{"question_no": 1, "question_label": "1", "question_type": "choice", "student_answer": "A", "standard_answer": "A", "max_score": 2, "earned_score": 2, "confidence": 0.92, "needs_review": false, "comment": "检测到划改后选A", {box_example}}}\n'
         "  ]\n"
         "}"
     )
@@ -532,20 +673,9 @@ def ai_grade_homework_page(
     except (TypeError, ValueError):
         s_conf = 0.0
 
-    combined_stu = " ".join(p for p in (s_name, s_no, s_raw) if p)
-    if combined_stu:
-        best_id, match_conf, candidates, name_needs_review = match_student_to_roster(
-            combined_stu, roster, assigned_student_ids
-        )
-        if best_id is not None and s_name:
-            matched_stu = next((s for s in roster if int(s["id"]) == best_id), None)
-            if matched_stu and matched_stu["name"] == s_name and s_conf >= 0.75:
-                match_conf = round(max(match_conf, min(0.99, s_conf)), 3)
-                name_needs_review = best_id in assigned_student_ids or match_conf < 0.78
-                if candidates:
-                    candidates[0].confidence = match_conf
-    else:
-        best_id, match_conf, candidates, name_needs_review = None, 0.0, [], True
+    best_id, match_conf, resolved_raw_stu, candidates, name_needs_review = _resolve_ai_student_match(
+        s_raw, s_name, s_no, s_conf, roster, assigned_student_ids
+    )
 
     # 2. Question results normalization
     raw_results = parsed.get("results")
@@ -590,7 +720,7 @@ def ai_grade_homework_page(
             conf = 0.85
 
         ai_comment = str(ai_item.get("comment") or "").strip()
-        bbox = _normalize_bbox(ai_item.get("bbox"))
+        bbox = _extract_item_bbox(ai_item, default_order=box_order, img_w=img_w, img_h=img_h)
         ai_needs_rev = bool(ai_item.get("needs_review"))
 
         if not ai_item:
@@ -670,4 +800,81 @@ def ai_grade_homework_page(
             )
         )
 
-    return final_answers, best_id, match_conf, s_raw or combined_stu, candidates, name_needs_review
+    # Pass 2: Pure localization calibration for tight, drift-free box_2d anchors
+    should_refine = str(settings.get("homework_refine_bbox", "true")).lower() != "false"
+    if should_refine and final_answers:
+        try:
+            refined = ai_refine_homework_boxes(img_bgr, final_answers, settings)
+            if refined:
+                for item in final_answers:
+                    if item.question_no in refined:
+                        item.bbox = refined[item.question_no]
+        except Exception:
+            pass
+
+    return final_answers, best_id, match_conf, resolved_raw_stu, candidates, name_needs_review
+
+
+def ai_refine_homework_boxes(
+    img_bgr: np.ndarray,
+    answers: list[AnswerResultItem],
+    settings: dict[str, str],
+) -> dict[int, list[float]]:
+    """
+    Second-pass pure spatial localization: asks Vision AI ONLY to return tight box coordinates
+    for each student answer so grading reasoning never competes with spatial precision.
+    """
+    if not answers:
+        return {}
+
+    img_h, img_w = img_bgr.shape[:2]
+    use_xyxy = _uses_xyxy_box_format(settings)
+    box_order = "xyxy" if use_xyxy else "yxyx"
+    coord_desc = (
+        "bbox_2d: [xmin, ymin, xmax, ymax]（0~1000 整数，横坐标在前、纵坐标在后，依次为左、上、右、下）"
+        if use_xyxy
+        else "box_2d: [ymin, xmin, ymax, xmax]（0~1000 整数，纵坐标在前、横坐标在后）"
+    )
+    box_ex = '{"question_no": 1, "bbox_2d": [265, 142, 305, 188]}' if use_xyxy else '{"question_no": 1, "box_2d": [142, 265, 188, 305]}'
+
+    item_lines = []
+    for a in answers:
+        lbl = a.question_label or str(a.question_no)
+        q_type = a.question_type or "choice"
+        ans_hint = a.selected or "(空)"
+        if q_type == "choice":
+            target_desc = f"第{lbl}题题干末尾括号 ( ) 内的手写字母「{ans_hint}」"
+        elif q_type == "blank":
+            target_desc = f"第{lbl}题填空横线上的手写内容「{ans_hint[:20]}」"
+        else:
+            target_desc = f"第{lbl}题学生手写作答区域「{ans_hint[:20]}」"
+        item_lines.append(f"- question_no={a.question_no}: 定位 {target_desc}")
+
+    prompt = (
+        "你是一个高精度的试卷手写答案目标检测器。本次任务**不需要判分**，只做空间位置精确定位。\n"
+        f"请找出图中以下每道题学生手写答案的紧贴边界框 {coord_desc}：\n"
+        + "\n".join(item_lines)
+        + "\n\n定位严格规范：\n"
+        "1. 选择题必须**只框住括号 ( ) 里面手写字母本身**（宽约 30~60，高约 28~55），切勿框入上一行印刷字或下方 A/B/C/D 选项；\n"
+        "2. 若学生把原答案划掉并在旁边重写（划改），只框住最终保留的有效手写答案；\n"
+        "3. 若某题完全未作答找不到手写字迹，请框住该题对应的空白括号 ( ) 或答题横线位置。\n\n"
+        f'请严格返回 JSON 对象：{{"boxes": [{box_ex}]}}'
+    )
+
+    parsed, _ = call_vision_model_json(img_bgr, prompt, settings, timeout_sec=45.0)
+    raw_boxes = parsed.get("boxes")
+    if not isinstance(raw_boxes, list):
+        return {}
+
+    refined: dict[int, list[float]] = {}
+    for entry in raw_boxes:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            q_no = int(entry.get("question_no"))
+        except (TypeError, ValueError):
+            continue
+        box = _extract_item_bbox(entry, default_order=box_order, img_w=img_w, img_h=img_h)
+        if box:
+            refined[q_no] = box
+    return refined
