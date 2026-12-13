@@ -1,23 +1,27 @@
 import React, { useRef, useState } from 'react'
-import { MousePointer, SquareDashed, UserSquare2, ZoomIn, ZoomOut } from 'lucide-react'
-import type { BubbleBlock, NameRegion } from '../types'
+import { FileText, Hash, MousePointer, SquareDashed, UserSquare2, ZoomIn, ZoomOut } from 'lucide-react'
+import type { BubbleBlock, IdBubbleBlock, NameRegion, SubjectiveRegion } from '../types'
 
 interface Props {
   imageUrl: string
   blocks: BubbleBlock[]
+  idBlocks: IdBubbleBlock[]
   nameRegions: NameRegion[]
+  subjectiveRegions: SubjectiveRegion[]
   selectedId: string | null
   onSelect: (id: string | null) => void
   onChangeBlocks: (blocks: BubbleBlock[]) => void
+  onChangeIdBlocks: (blocks: IdBubbleBlock[]) => void
   onChangeNameRegions: (regions: NameRegion[]) => void
+  onChangeSubjectiveRegions: (regions: SubjectiveRegion[]) => void
 }
 
-type ToolMode = 'bubble' | 'name' | 'select'
+type ToolMode = 'bubble' | 'id_block' | 'name' | 'subjective' | 'select'
 
 type DragState =
   | {
       kind: 'create'
-      mode: 'bubble' | 'name'
+      mode: 'bubble' | 'id_block' | 'name' | 'subjective'
       startX: number
       startY: number
       curX: number
@@ -25,7 +29,7 @@ type DragState =
     }
   | {
       kind: 'move' | 'resize'
-      targetType: 'bubble' | 'name'
+      targetType: 'bubble' | 'id_block' | 'name' | 'subjective'
       id: string
       startX: number
       startY: number
@@ -37,11 +41,15 @@ const LETTERS = 'ABCDEFGH'
 export const TemplateCanvas: React.FC<Props> = ({
   imageUrl,
   blocks,
+  idBlocks,
   nameRegions,
+  subjectiveRegions,
   selectedId,
   onSelect,
   onChangeBlocks,
+  onChangeIdBlocks,
   onChangeNameRegions,
+  onChangeSubjectiveRegions,
 }) => {
   const [tool, setTool] = useState<ToolMode>('bubble')
   const [zoom, setZoom] = useState<number>(1)
@@ -60,6 +68,12 @@ export const TemplateCanvas: React.FC<Props> = ({
   const nextStartQ = (): number => {
     if (blocks.length === 0) return 1
     return Math.max(...blocks.map((b) => b.start_q + b.question_count))
+  }
+
+  const nextSubjQ = (): number => {
+    const choiceMax = nextStartQ() - 1
+    const subjMax = subjectiveRegions.reduce((m, r) => Math.max(m, r.question_no), choiceMax)
+    return subjMax + 1
   }
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -81,7 +95,7 @@ export const TemplateCanvas: React.FC<Props> = ({
 
   const handleBoxPointerDown = (
     e: React.PointerEvent<HTMLDivElement>,
-    targetType: 'bubble' | 'name',
+    targetType: 'bubble' | 'id_block' | 'name' | 'subjective',
     item: { id: string; x: number; y: number; w: number; h: number },
     kind: 'move' | 'resize',
   ) => {
@@ -124,6 +138,10 @@ export const TemplateCanvas: React.FC<Props> = ({
     const nextRect = updateRect(drag.orig)
     if (drag.targetType === 'bubble') {
       onChangeBlocks(blocks.map((b) => (b.id === drag.id ? { ...b, ...nextRect } : b)))
+    } else if (drag.targetType === 'id_block') {
+      onChangeIdBlocks(idBlocks.map((b) => (b.id === drag.id ? { ...b, ...nextRect } : b)))
+    } else if (drag.targetType === 'subjective') {
+      onChangeSubjectiveRegions(subjectiveRegions.map((s) => (s.id === drag.id ? { ...s, ...nextRect } : s)))
     } else {
       onChangeNameRegions(nameRegions.map((r) => (r.id === drag.id ? { ...r, ...nextRect } : r)))
     }
@@ -152,6 +170,38 @@ export const TemplateCanvas: React.FC<Props> = ({
             cell_padding: 0.14,
           }
           onChangeBlocks([...blocks, newBlock])
+          onSelect(id)
+        } else if (drag.mode === 'id_block') {
+          const newIdBlock: IdBubbleBlock = {
+            id,
+            label: idBlocks.length === 0 ? '考号涂卡区' : `考号区${idBlocks.length + 1}`,
+            x,
+            y,
+            w,
+            h,
+            digits: 4,
+            direction: 'vertical',
+            zero_first: true,
+            cell_padding: 0.14,
+          }
+          onChangeIdBlocks([...idBlocks, newIdBlock])
+          onSelect(id)
+        } else if (drag.mode === 'subjective') {
+          const qNo = nextSubjQ()
+          const newSubj: SubjectiveRegion = {
+            id,
+            question_no: qNo,
+            question_label: String(qNo),
+            question_type: 'subjective',
+            x,
+            y,
+            w,
+            h,
+            max_score: 4,
+            answer: '',
+            rubric: '',
+          }
+          onChangeSubjectiveRegions([...subjectiveRegions, newSubj])
           onSelect(id)
         } else {
           const newReg: NameRegion = {
@@ -188,38 +238,62 @@ export const TemplateCanvas: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => setTool('bubble')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
               tool === 'bubble'
                 ? 'bg-emerald-600 text-white shadow-sm'
                 : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
             }`}
           >
-            <SquareDashed className="w-4 h-4" />
-            框选涂卡区块
+            <SquareDashed className="w-3.5 h-3.5" />
+            涂卡题块
+          </button>
+          <button
+            type="button"
+            onClick={() => setTool('id_block')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
+              tool === 'id_block'
+                ? 'bg-sky-600 text-white shadow-sm'
+                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <Hash className="w-3.5 h-3.5" />
+            考号涂卡区
           </button>
           <button
             type="button"
             onClick={() => setTool('name')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
               tool === 'name'
                 ? 'bg-amber-500 text-white shadow-sm'
                 : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
             }`}
           >
-            <UserSquare2 className="w-4 h-4" />
-            框选姓名/学号区
+            <UserSquare2 className="w-3.5 h-3.5" />
+            姓名手写区
+          </button>
+          <button
+            type="button"
+            onClick={() => setTool('subjective')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
+              tool === 'subjective'
+                ? 'bg-purple-600 text-white shadow-sm'
+                : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            非选择题区
           </button>
           <button
             type="button"
             onClick={() => setTool('select')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
               tool === 'select'
                 ? 'bg-slate-800 text-white shadow-sm'
                 : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
             }`}
           >
-            <MousePointer className="w-4 h-4" />
-            选择 / 微调
+            <MousePointer className="w-3.5 h-3.5" />
+            选择微调
           </button>
         </div>
 
@@ -313,7 +387,13 @@ export const TemplateCanvas: React.FC<Props> = ({
                             )}
                           </div>
                           {oIdx === 0 && (
-                            <span className="absolute -left-4 text-[9px] font-bold text-emerald-800 bg-white/85 px-0.5 rounded">
+                            <span
+                              className={`absolute -left-5 text-[9px] font-bold px-1 rounded ${
+                                qIdx === 0 || qIdx === block.question_count - 1
+                                  ? 'bg-emerald-600 text-white shadow-xs'
+                                  : 'bg-white/90 text-emerald-800'
+                              }`}
+                            >
                               {qNo}
                             </span>
                           )}
@@ -328,6 +408,58 @@ export const TemplateCanvas: React.FC<Props> = ({
                   onPointerDown={(e) => handleBoxPointerDown(e, 'bubble', block, 'resize')}
                   className="absolute -right-1.5 -bottom-1.5 w-3.5 h-3.5 rounded-sm bg-emerald-600 border-2 border-white cursor-nwse-resize shadow"
                   title="拖拽调整区块大小"
+                />
+              </div>
+            )
+          })}
+
+          {/* Existing ID Bubble Blocks */}
+          {idBlocks.map((ib) => {
+            const isSel = selectedId === ib.id
+            const rows = ib.direction === 'vertical' ? 10 : ib.digits
+            const cols = ib.direction === 'vertical' ? ib.digits : 10
+            const digitsStr = ib.zero_first ? '0123456789' : '1234567890'
+            return (
+              <div
+                key={ib.id}
+                onPointerDown={(e) => handleBoxPointerDown(e, 'id_block', ib, 'move')}
+                style={{
+                  left: `${ib.x * 100}%`,
+                  top: `${ib.y * 100}%`,
+                  width: `${ib.w * 100}%`,
+                  height: `${ib.h * 100}%`,
+                }}
+                className={`absolute border-2 cursor-move ${
+                  isSel
+                    ? 'border-sky-600 bg-sky-500/15 ring-2 ring-sky-400/50 z-20'
+                    : 'border-sky-500/80 bg-sky-400/10 hover:border-sky-600 z-10'
+                }`}
+              >
+                <div className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-sky-600 text-white text-[10px] font-semibold whitespace-nowrap shadow-sm pointer-events-none">
+                  {ib.label} ({ib.digits}位)
+                </div>
+                <div
+                  className="w-full h-full grid pointer-events-none"
+                  style={{
+                    gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,
+                    gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                  }}
+                >
+                  {Array.from({ length: rows }).map((_, rIdx) =>
+                    Array.from({ length: cols }).map((__, cIdx) => {
+                      const digitChar = ib.direction === 'vertical' ? digitsStr[rIdx] : digitsStr[cIdx]
+                      const showLabel = ib.direction === 'vertical' ? cIdx === 0 : rIdx === 0
+                      return (
+                        <div key={`${rIdx}-${cIdx}`} className="flex items-center justify-center border border-sky-500/35">
+                          {showLabel && <span className="text-[8px] font-bold text-sky-900/80">{digitChar}</span>}
+                        </div>
+                      )
+                    }),
+                  )}
+                </div>
+                <div
+                  onPointerDown={(e) => handleBoxPointerDown(e, 'id_block', ib, 'resize')}
+                  className="absolute -right-1.5 -bottom-1.5 w-3.5 h-3.5 rounded-sm bg-sky-600 border-2 border-white cursor-nwse-resize shadow"
                 />
               </div>
             )
@@ -363,6 +495,36 @@ export const TemplateCanvas: React.FC<Props> = ({
             )
           })}
 
+          {/* Existing Subjective Regions */}
+          {subjectiveRegions.map((sr) => {
+            const isSel = selectedId === sr.id
+            return (
+              <div
+                key={sr.id}
+                onPointerDown={(e) => handleBoxPointerDown(e, 'subjective', sr, 'move')}
+                style={{
+                  left: `${sr.x * 100}%`,
+                  top: `${sr.y * 100}%`,
+                  width: `${sr.w * 100}%`,
+                  height: `${sr.h * 100}%`,
+                }}
+                className={`absolute border-2 border-dashed cursor-move ${
+                  isSel
+                    ? 'border-purple-600 bg-purple-400/15 ring-2 ring-purple-400/50 z-20'
+                    : 'border-purple-500 bg-purple-400/10 z-10'
+                }`}
+              >
+                <div className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-purple-600 text-white text-[10px] font-semibold whitespace-nowrap shadow-sm pointer-events-none">
+                  Q{sr.question_label || sr.question_no} ({sr.max_score}分)
+                </div>
+                <div
+                  onPointerDown={(e) => handleBoxPointerDown(e, 'subjective', sr, 'resize')}
+                  className="absolute -right-1.5 -bottom-1.5 w-3.5 h-3.5 rounded-sm bg-purple-600 border-2 border-white cursor-nwse-resize shadow"
+                />
+              </div>
+            )
+          })}
+
           {/* Active Creation Preview */}
           {previewRect && (
             <div
@@ -370,7 +532,11 @@ export const TemplateCanvas: React.FC<Props> = ({
               className={`absolute border-2 pointer-events-none z-30 ${
                 drag?.kind === 'create' && drag.mode === 'name'
                   ? 'border-amber-500 border-dashed bg-amber-400/20'
-                  : 'border-emerald-600 bg-emerald-400/20'
+                  : drag?.kind === 'create' && drag.mode === 'id_block'
+                    ? 'border-sky-600 bg-sky-400/20'
+                    : drag?.kind === 'create' && drag.mode === 'subjective'
+                      ? 'border-purple-600 border-dashed bg-purple-400/20'
+                      : 'border-emerald-600 bg-emerald-400/20'
               }`}
             />
           )}

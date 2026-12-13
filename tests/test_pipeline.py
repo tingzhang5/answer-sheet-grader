@@ -22,7 +22,7 @@ os.environ["ASG_DATA_DIR"] = _TEST_DATA_DIR
 from backend.config import find_chinese_font  # noqa: E402
 from backend.database import init_db  # noqa: E402
 from backend.main import app  # noqa: E402
-from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock  # noqa: E402
+from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock, IdBubbleBlock, SubjectiveRegion  # noqa: E402
 from backend.services.ai_verifier import (  # noqa: E402
     _extract_item_bbox,
     _extract_json_object,
@@ -34,8 +34,14 @@ from backend.services.ai_verifier import (  # noqa: E402
     call_vision_model_json,
 )
 from backend.services.image_utils import encode_image_jpeg_bytes, read_image_bgr  # noqa: E402
-from backend.services.ocr_engine import match_student_to_roster  # noqa: E402
-from backend.services.omr_engine import compute_cell_boxes  # noqa: E402
+from backend.services.ocr_engine import match_student_by_omr_id, match_student_to_roster  # noqa: E402
+from backend.services.omr_engine import (  # noqa: E402
+    compute_cell_boxes,
+    compute_id_cell_boxes,
+    grade_bubbles,
+    grade_id_blocks,
+    refine_block_bounds_to_bubbles,
+)
 
 def _load_or_build_reference_card() -> np.ndarray:
     """
@@ -890,6 +896,116 @@ def test_chinese_vision_models_compat_and_bbox(monkeypatch):
     assert answers[0].bbox == [0.26, 0.14, 0.05, 0.05]
     assert abs(answers[1].bbox[0] - 0.8) < 0.005
     assert abs(answers[1].bbox[1] - 0.3) < 0.005
+
+
+def test_id_bubble_grid_and_hybrid_subjective(monkeypatch):
+    """Verify 4-digit OMR student ID reading, roster matching, and hybrid choice + subjective grading."""
+    w, h = 800, 1000
+    blank = np.full((h, w, 3), 255, dtype=np.uint8)
+    id_block = IdBubbleBlock(
+        id="id1", label="考号区", x=0.70, y=0.12, w=0.22, h=0.28, digits=4, direction="vertical", zero_first=True
+    )
+    for _, cells in compute_id_cell_boxes(id_block, w, h):
+        for ch, (x1, y1, x2, y2) in cells:
+            cv2.circle(blank, ((x1 + x2) // 2, (y1 + y2) // 2), max(5, min(x2 - x1, y2 - y1) // 3), (40, 40, 40), 1)
+
+    stud = blank.copy()
+    target_digits = "1619"
+    for d_idx, cells in compute_id_cell_boxes(id_block, w, h):
+        for ch, (x1, y1, x2, y2) in cells:
+            if ch == target_digits[d_idx]:
+                cv2.circle(stud, ((x1 + x2) // 2, (y1 + y2) // 2), max(5, min(x2 - x1, y2 - y1) // 3), (35, 35, 35), -1)
+
+    res = grade_id_blocks(blank, stud, [id_block])
+    assert res["student_no"] == "1619"
+    assert res["needs_review"] is False
+
+    roster = [
+        {"id": 10, "student_no": "20261619", "name": "李齐辰"},
+        {"id": 11, "student_no": "20261620", "name": "李齐辰"},
+    ]
+    matched_id, conf, _, needs_rev = match_student_by_omr_id(res["student_no"], roster)
+    assert matched_id == 10
+    assert conf >= 0.9
+    assert needs_rev is False
+
+    # Hybrid grade_bubbles skips subjective answer_key items
+    c_block = BubbleBlock(id="b1", x=0.1, y=0.15, w=0.25, h=0.2, start_q=1, question_count=2, option_count=4)
+    key = [
+        AnswerKeyItem(question_no=1, question_label="1", question_type="choice", answer="A", score=3.0),
+        AnswerKeyItem(question_no=2, question_label="2", question_type="choice", answer="B", score=3.0),
+        AnswerKeyItem(question_no=17, question_label="17(1)", question_type="subjective", answer="人文主义", score=14.0),
+    ]
+    omr_ans = grade_bubbles(blank, stud, [c_block], key, skip_question_nos={17})
+    assert [a.question_no for a in omr_ans] == [1, 2]
+
+    # End-to-end API CRUD with id_blocks & subjective_regions
+    client = TestClient(app)
+    created = client.post("/api/exams", json={"title": "混合卷测试", "subject": "历史", "exam_mode": "omr"}).json()
+    subj_reg = SubjectiveRegion(
+        id="s1", question_no=17, question_label="17(1)", question_type="subjective",
+        x=0.08, y=0.65, w=0.84, h=0.15, max_score=14.0, answer="反对神权",
+    )
+    upd = client.put(
+        f"/api/exams/{created['id']}",
+        json={
+            "id_blocks": [id_block.model_dump()],
+            "subjective_regions": [subj_reg.model_dump()],
+            "answer_key": [k.model_dump() for k in key],
+        },
+    ).json()
+    assert len(upd["id_blocks"]) == 1
+    assert len(upd["subjective_regions"]) == 1
+    assert upd["total_score"] == 20.0
+
+
+def test_self_template_anti_red_and_row_snapping():
+    """
+    Verify:
+    1. Using a filled & red-pen-marked sheet as BOTH template and student grades pencil answers accurately
+       and ignores dark red teacher grading pen (BGR: (45, 45, 165)).
+    2. A 1-row downward-shifted AI box snaps right back onto Q1..Q12 via refine_block_bounds_to_bubbles.
+    """
+    w, h = 900, 1200
+    sheet = np.full((h, w, 3), 248, dtype=np.uint8)
+    true_block = BubbleBlock(id="b1", x=0.20, y=0.18, w=0.28, h=0.42, start_q=1, question_count=12, option_count=4)
+    pencil_choices = list("ADBDACBBADCD")
+
+    for q_no, opt_boxes in compute_cell_boxes(true_block, w, h):
+        target_opt = pencil_choices[q_no - 1]
+        for label, (x1, y1, x2, y2) in opt_boxes:
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+            rad = max(6, min(x2 - x1, y2 - y1) // 3)
+            cv2.circle(sheet, (cx, cy), rad, (50, 50, 50), 2)
+            if label == target_opt:
+                cv2.circle(sheet, (cx, cy), max(4, rad - 2), (55, 55, 55), -1)
+
+    # Draw dark red teacher grading pen marks over wrong options on Q3 and Q5 (BGR: (45, 45, 175))
+    q_cells = dict(compute_cell_boxes(true_block, w, h))
+    for q_no, wrong_opt in [(3, "A"), (5, "C")]:
+        x1, y1, x2, y2 = dict(q_cells[q_no])[wrong_opt]
+        cv2.circle(sheet, ((x1 + x2) // 2, (y1 + y2) // 2), 9, (45, 45, 175), -1)
+
+    key = [
+        AnswerKeyItem(question_no=i + 1, question_label=str(i + 1), question_type="choice", answer=ans, score=3.0)
+        for i, ans in enumerate(pencil_choices)
+    ]
+
+    # Case 1: Using filled sheet as BOTH template and student -> auto-switches to inner-mask, ignores red pen
+    res = grade_bubbles(sheet, sheet, [true_block], key)
+    assert [r.selected for r in res] == pencil_choices
+    assert all(r.is_correct for r in res)
+
+    # Case 2: Shift block down by 1 full row -> refine_block_bounds_to_bubbles snaps back onto Q1
+    row_h_norm = true_block.h / 12.0
+    shifted_y = true_block.y + row_h_norm * 1.0
+    snapped_x, snapped_y, snapped_w, snapped_h = refine_block_bounds_to_bubbles(
+        sheet, true_block.x + 0.008, shifted_y, true_block.w, true_block.h, 12, 4
+    )
+    assert abs(snapped_y - true_block.y) < row_h_norm * 0.35
+    assert abs(snapped_x - true_block.x) < (true_block.w / 4.0) * 0.35
+
+
 
 
 

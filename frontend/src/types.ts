@@ -36,6 +36,66 @@ export interface NameRegion {
   h: number;
 }
 
+export interface IdBubbleBlock {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  digits: number;
+  direction: 'vertical' | 'horizontal';
+  zero_first: boolean;
+  cell_padding: number;
+}
+
+export interface SubjectiveRegion {
+  id: string;
+  question_no: number;
+  question_label: string;
+  question_type: 'blank' | 'subjective';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  max_score: number;
+  answer: string;
+  rubric: string;
+}
+
+export interface DesignerChoiceGroup {
+  start_q: number;
+  question_count: number;
+  option_count: number;
+  score_per_q: number;
+}
+
+export interface DesignerSubjectiveItem {
+  question_no: number;
+  question_label: string;
+  question_type: 'blank' | 'subjective';
+  max_score: number;
+  lines: number;
+  box_height: number;
+  prompt_hint: string;
+}
+
+export interface SheetDesignerConfig {
+  title: string;
+  subtitle: string;
+  subject: string;
+  theme: 'red' | 'bw';
+  bubble_shape: 'circle' | 'rect';
+  show_fiducials: boolean;
+  header_fields: string[];
+  id_digits: number;
+  id_title: string;
+  choice_section_title: string;
+  choice_groups: DesignerChoiceGroup[];
+  subjective_section_title: string;
+  subjective_items: DesignerSubjectiveItem[];
+}
+
 export interface AnswerKeyItem {
   question_no: number;
   question_label?: string;
@@ -54,7 +114,9 @@ export interface ExamItem {
   image_width: number;
   image_height: number;
   blocks: BubbleBlock[];
+  id_blocks: IdBubbleBlock[];
   name_regions: NameRegion[];
+  subjective_regions: SubjectiveRegion[];
   answer_key: AnswerKeyItem[];
   total_score: number;
   created_at: string;

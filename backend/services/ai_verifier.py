@@ -8,14 +8,20 @@ import cv2
 import httpx
 import numpy as np
 
-from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock, NameCandidate
+from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock, NameCandidate, SubjectiveRegion
 from backend.services.image_utils import encode_image_jpeg_bytes
 from backend.services.ocr_engine import (
     find_same_name_peers,
     has_unique_student_no_match,
     match_student_to_roster,
 )
-from backend.services.omr_engine import crop_labeled_block
+from backend.services.omr_engine import (
+    build_subjective_composite,
+    crop_labeled_block,
+    crop_subjective_region,
+    refine_block_bounds_to_bubbles,
+    suppress_red_for_ai,
+)
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -306,13 +312,14 @@ def ai_verify_questions(
 
     crops: list[np.ndarray] = []
     block_descriptions: list[str] = []
+    clean_bgr = suppress_red_for_ai(aligned_bgr)
 
     for idx, block in enumerate(blocks, start=1):
         block_qs = set(range(block.start_q, block.start_q + block.question_count))
         overlap = sorted(block_qs & target_q_nos)
         if not overlap:
             continue
-        crop = crop_labeled_block(aligned_bgr, block, target_q_nos=set(overlap))
+        crop = crop_labeled_block(clean_bgr, block, target_q_nos=set(overlap))
         if crop is None:
             continue
         # Add clean white header bar above block image so AI knows exact question range & layout
@@ -346,10 +353,11 @@ def ai_verify_questions(
     prompt = (
         "请仔细观察图片中的答题卡涂抹区域（橙色圆点标记的是重点核对题号）。\n"
         f"本次需要识别的题号为：[{q_list_str}]。\n"
-        "请判断每一题学生真实涂黑/涂抹的选项：\n"
+        "请判断每一题**学生用铅笔/黑笔/蓝笔真实涂黑**的选项：\n"
+        "- 务必忽略所有红笔批改痕迹（红勾、红叉、老师用红笔补圈或划改的印记），只看学生原本的灰黑/蓝色实心填涂；\n"
         "- 若清晰涂抹了单个选项，填对应大写字母如 \"A\"、\"B\"、\"C\"、\"D\"；\n"
         "- 若完全未涂抹（或擦除干净），填空字符串 \"\"；\n"
-        "- 若同一题明显涂了两个及以上选项，填 \"MULTI\"。\n\n"
+        "- 若同一题学生明显涂了两个及以上选项，填 \"MULTI\"。\n\n"
         "请严格返回 JSON 对象：\n"
         '{"answers": {"1": "A", "2": "", "3": "MULTI"}}'
     )
@@ -878,3 +886,433 @@ def ai_refine_homework_boxes(
         if box:
             refined[q_no] = box
     return refined
+
+
+def ai_grade_subjective_regions(
+    aligned_bgr: np.ndarray,
+    subjective_regions: list[SubjectiveRegion],
+    settings: dict[str, str],
+    subject: str = "",
+) -> list[AnswerResultItem]:
+    """Grade cropped non-choice / subjective / diagram regions of a hybrid answer sheet via Vision AI."""
+    if not subjective_regions:
+        return []
+
+    ordered = sorted(subjective_regions, key=lambda r: r.question_no)
+    results_by_q: dict[int, AnswerResultItem] = {}
+    subj_hint = f"学科：{subject}。" if subject else ""
+
+    for start in range(0, len(ordered), 6):
+        chunk = ordered[start : start + 6]
+        composite = build_subjective_composite(aligned_bgr, chunk)
+        if composite is None:
+            single = crop_subjective_region(aligned_bgr, chunk[0])
+            if single is None:
+                continue
+            composite = single
+
+        item_lines = []
+        for r in chunk:
+            lbl = r.question_label or str(r.question_no)
+            q_type_txt = "填空题" if r.question_type == "blank" else "简答/材料/读图题"
+            ans_txt = r.answer.strip() or "(未预设固定文本，请结合题干或图上作答要点酌情给分)"
+            rub_txt = f" | 采分点: {r.rubric.strip()}" if r.rubric.strip() else ""
+            item_lines.append(
+                f"- question_no={r.question_no} (显示题号:{lbl}, 题型:{q_type_txt}, 满分:{r.max_score:g}分): 参考答案={ans_txt}{rub_txt}"
+            )
+
+        prompt = (
+            f"你是一位严谨负责的阅卷老师助手。{subj_hint}下方拼图中按标题栏分隔展示了同一份试卷的各个非选择题作答区（含文字填空、材料简答或地图线路标注）。\n\n"
+            "待批阅题目与标准答案：\n"
+            + "\n".join(item_lines)
+            + "\n\n评分要求：\n"
+            "1. 仔细辨认对应题号横线/方框内的手写文字或图中手绘标注（如有地图/示意图路线或标记，也需按参考要点评估）；\n"
+            "2. 对照参考答案与采分点，在 0 到满分之间给出合理得分（earned_score，可给半分或部分分）；\n"
+            "3. 若手写字迹极度模糊、完全看不清或无法确定是否正确，请设 needs_review 为 true 且 confidence 低于 0.72；\n"
+            "4. student_answer 简洁概括学生手写内容或作图情况（未作答填 \"\"），comment 简洁说明得分/扣分原因。\n\n"
+            "请严格返回 JSON 对象：\n"
+            '{"results": [{"question_no": 17, "student_answer": "...", "earned_score": 4, "confidence": 0.88, "needs_review": false, "comment": "要点完整"}]}'
+        )
+
+        parsed, _ = call_vision_model_json(composite, prompt, settings, timeout_sec=65.0)
+        raw_list = parsed.get("results")
+        if not isinstance(raw_list, list):
+            raw_list = []
+
+        ai_by_q: dict[int, dict[str, Any]] = {}
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            try:
+                q_no = int(item.get("question_no"))
+            except (TypeError, ValueError):
+                continue
+            ai_by_q[q_no] = item
+
+        for reg in chunk:
+            ai_item = ai_by_q.get(reg.question_no)
+            lbl = reg.question_label or str(reg.question_no)
+            bbox = [round(reg.x, 4), round(reg.y, 4), round(reg.w, 4), round(reg.h, 4)]
+            if not ai_item:
+                results_by_q[reg.question_no] = AnswerResultItem(
+                    question_no=reg.question_no,
+                    question_label=lbl,
+                    question_type=reg.question_type,
+                    standard_answer=reg.answer,
+                    max_score=float(reg.max_score),
+                    selected="",
+                    is_correct=False,
+                    earned_score=0.0,
+                    confidence=0.0,
+                    status="blank",
+                    needs_review=True,
+                    verified_by="ai_subjective",
+                    ai_comment="AI 未返回该主观题评分，请人工确认",
+                    bbox=bbox,
+                )
+                continue
+
+            sel = str(ai_item.get("student_answer") or "").strip()
+            try:
+                earned = float(ai_item.get("earned_score") if ai_item.get("earned_score") is not None else 0.0)
+            except (TypeError, ValueError):
+                earned = 0.0
+            earned = round(max(0.0, min(float(reg.max_score), earned)), 2)
+            try:
+                conf = max(0.0, min(1.0, float(ai_item.get("confidence") if ai_item.get("confidence") is not None else 0.85)))
+            except (TypeError, ValueError):
+                conf = 0.85
+
+            is_correct = bool(reg.max_score > 0 and earned >= reg.max_score)
+            needs_rev = bool(ai_item.get("needs_review")) or conf < 0.72
+            if not sel and earned <= 0:
+                status = "blank"
+                needs_rev = True
+            elif is_correct:
+                status = "ok"
+            elif earned > 0:
+                status = "partial"
+            else:
+                status = "ok"
+
+            results_by_q[reg.question_no] = AnswerResultItem(
+                question_no=reg.question_no,
+                question_label=lbl,
+                question_type=reg.question_type,
+                standard_answer=reg.answer,
+                max_score=float(reg.max_score),
+                ai_choice=sel,
+                selected=sel,
+                is_correct=is_correct,
+                earned_score=earned,
+                confidence=round(conf, 3),
+                status=status,
+                needs_review=needs_rev,
+                verified_by="ai_subjective",
+                ai_comment=str(ai_item.get("comment") or "").strip(),
+                bbox=bbox,
+            )
+
+    return [results_by_q[r.question_no] for r in ordered if r.question_no in results_by_q]
+
+
+def _clamp_norm_rect(x: float, y: float, w: float, h: float) -> tuple[float, float, float, float]:
+    nx = max(0.0, min(0.97, float(x)))
+    ny = max(0.0, min(0.97, float(y)))
+    nw = max(0.015, min(1.0 - nx, float(w)))
+    nh = max(0.012, min(1.0 - ny, float(h)))
+    return round(nx, 4), round(ny, 4), round(nw, 4), round(nh, 4)
+
+
+def ai_detect_sheet_layout(img_bgr: np.ndarray, settings: dict[str, str]) -> dict[str, Any]:
+    """
+    Detect choice bubble columns, student ID bubble grids, name regions, and subjective regions
+    from an uploaded blank or sample answer sheet photo.
+    """
+    img_h, img_w = img_bgr.shape[:2]
+    use_xyxy = _uses_xyxy_box_format(settings)
+    box_order = "xyxy" if use_xyxy else "yxyx"
+    if use_xyxy:
+        coord_desc = "bbox_2d: [xmin, ymin, xmax, ymax]（四个 0~1000 整数，左、上、右、下）"
+        ex_b = '"bbox_2d": [365, 200, 480, 620]'
+        ex_n = '"bbox_2d": [60, 20, 620, 95]'
+        ex_i = '"bbox_2d": [740, 160, 910, 430]'
+        ex_s = '"bbox_2d": [70, 680, 920, 820]'
+    else:
+        coord_desc = "box_2d: [ymin, xmin, ymax, xmax]（四个 0~1000 整数，上、左、下、右）"
+        ex_b = '"box_2d": [200, 365, 620, 480]'
+        ex_n = '"box_2d": [20, 60, 95, 620]'
+        ex_i = '"box_2d": [160, 740, 430, 910]'
+        ex_s = '"box_2d": [680, 70, 820, 920]'
+
+    prompt = (
+        "你是一个高精度试卷答题卡版面结构解析器。请仔细观察这张答题卡/试卷图片（可能是空白卷，也可能是已作答样卷），"
+        f"识别出所有区域并输出坐标 {coord_desc}：\n"
+        "1. name_regions：顶部的姓名/班级/学号手写信息区域；\n"
+        "2. blocks：客观题涂卡区块。注意！如果同一大题分成多列（例如左列 1-12 题、中列 13-16 题），**必须拆成多个独立 block**；"
+        "每个 block 必须**严格从该栏第一题（例如第1题、第13题）的气泡上边缘开始**，一直框到该栏最后一题气泡下边缘，绝对不能漏掉第1题导致全列错位！同时只紧贴选项气泡 A~D（或 A~E）的矩阵外缘，**不要把左侧印刷题号包进去**；准确填 start_q、question_count、option_count、direction（每行一题填 horizontal，每列一题填 vertical）；\n"
+        "3. id_blocks：右侧或顶部由 0~9 数字圆圈/方框组成的「考号/学号涂卡矩阵」（如有）。框只紧贴 0~9 气泡矩阵本身，**不要把上方空白填数小格子包进去**！填 digits（位数，如4或8）、direction（通常竖列每位0-9从上到下填 vertical）、zero_first（0在最上/左填 true）；\n"
+        "4. subjective_regions：机读卡下方的非选择题/填空/简答/读图答题区域（如有），框住该题的作答横线或作图留白区（含小题题号，如 17(1)、17(2)），分配递增整数 question_no（接在客观题后面），填 question_label、question_type（blank 或 subjective）和图中标出的分值 max_score。\n\n"
+        "请严格返回 JSON 对象（无多余说明）：\n"
+        "{\n"
+        '  "title_guess": "试卷标题（如无写空）",\n'
+        '  "subject_guess": "学科（如历史/数学，未知留空）",\n'
+        f'  "name_regions": [{{"label": "班级/姓名区", {ex_n}}}],\n'
+        f'  "blocks": [{{"start_q": 1, "question_count": 12, "option_count": 4, "direction": "horizontal", "score_per_q": 3, {ex_b}}}],\n'
+        f'  "id_blocks": [{{"label": "考号涂卡区", "digits": 4, "direction": "vertical", "zero_first": true, {ex_i}}}],\n'
+        f'  "subjective_regions": [{{"question_no": 17, "question_label": "17(1)", "question_type": "subjective", "max_score": 14, {ex_s}}}]\n'
+        "}"
+    )
+
+    parsed, _ = call_vision_model_json(img_bgr, prompt, settings, timeout_sec=65.0)
+    raw_names = parsed.get("name_regions") if isinstance(parsed.get("name_regions"), list) else []
+    raw_blocks = parsed.get("blocks") if isinstance(parsed.get("blocks"), list) else []
+    raw_ids = parsed.get("id_blocks") if isinstance(parsed.get("id_blocks"), list) else []
+    raw_subjs = parsed.get("subjective_regions") if isinstance(parsed.get("subjective_regions"), list) else []
+
+    name_regions: list[dict[str, Any]] = []
+    for idx, n in enumerate(raw_names, start=1):
+        if not isinstance(n, dict):
+            continue
+        box = _extract_item_bbox(n, default_order=box_order, img_w=img_w, img_h=img_h)
+        if not box:
+            continue
+        x, y, w, h = _clamp_norm_rect(*box)
+        name_regions.append({"id": f"auto_name_{idx}", "label": str(n.get("label") or f"信息区{idx}"), "x": x, "y": y, "w": w, "h": h})
+
+    blocks: list[dict[str, Any]] = []
+    score_by_q: dict[int, float] = {}
+    for idx, b in enumerate(raw_blocks, start=1):
+        if not isinstance(b, dict):
+            continue
+        box = _extract_item_bbox(b, default_order=box_order, img_w=img_w, img_h=img_h)
+        if not box:
+            continue
+        x, y, w, h = _clamp_norm_rect(*box)
+        start_q = max(1, int(b.get("start_q") or 1))
+        q_cnt = max(1, min(100, int(b.get("question_count") or 5)))
+        opt_cnt = max(2, min(8, int(b.get("option_count") or 4)))
+        direction = "vertical" if str(b.get("direction") or "").lower() == "vertical" else "horizontal"
+        spq = float(b.get("score_per_q") or 2.0)
+        rows = q_cnt if direction == "horizontal" else opt_cnt
+        cols = opt_cnt if direction == "horizontal" else q_cnt
+        x, y, w, h = refine_block_bounds_to_bubbles(img_bgr, x, y, w, h, rows, cols)
+        blocks.append(
+            {
+                "id": f"auto_b_{idx}",
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "start_q": start_q,
+                "question_count": q_cnt,
+                "option_count": opt_cnt,
+                "direction": direction,
+                "cell_padding": 0.14,
+            }
+        )
+        for qn in range(start_q, start_q + q_cnt):
+            score_by_q[qn] = max(0.0, spq)
+
+    id_blocks: list[dict[str, Any]] = []
+    for idx, ib in enumerate(raw_ids, start=1):
+        if not isinstance(ib, dict):
+            continue
+        box = _extract_item_bbox(ib, default_order=box_order, img_w=img_w, img_h=img_h)
+        if not box:
+            continue
+        x, y, w, h = _clamp_norm_rect(*box)
+        digits = max(1, min(16, int(ib.get("digits") or 4)))
+        direction = "horizontal" if str(ib.get("direction") or "").lower() == "horizontal" else "vertical"
+        zero_first = bool(ib.get("zero_first", True))
+        id_rows = 10 if direction == "vertical" else digits
+        id_cols = digits if direction == "vertical" else 10
+        x, y, w, h = refine_block_bounds_to_bubbles(img_bgr, x, y, w, h, id_rows, id_cols)
+        id_blocks.append(
+            {
+                "id": f"auto_id_{idx}",
+                "label": str(ib.get("label") or "考号涂卡区"),
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "digits": digits,
+                "direction": direction,
+                "zero_first": zero_first,
+                "cell_padding": 0.14,
+            }
+        )
+
+    max_choice_q = max([b["start_q"] + b["question_count"] - 1 for b in blocks], default=0)
+    subjective_regions: list[dict[str, Any]] = []
+    used_q_nos = set(score_by_q.keys())
+    next_subj_q = max_choice_q + 1
+    for idx, sr in enumerate(raw_subjs, start=1):
+        if not isinstance(sr, dict):
+            continue
+        box = _extract_item_bbox(sr, default_order=box_order, img_w=img_w, img_h=img_h)
+        if not box:
+            continue
+        x, y, w, h = _clamp_norm_rect(*box)
+        try:
+            q_no = int(sr.get("question_no") or next_subj_q)
+        except (TypeError, ValueError):
+            q_no = next_subj_q
+        while q_no in used_q_nos:
+            q_no += 1
+        used_q_nos.add(q_no)
+        next_subj_q = max(next_subj_q + 1, q_no + 1)
+        q_type = "blank" if str(sr.get("question_type") or "").lower() == "blank" else "subjective"
+        q_label = str(sr.get("question_label") or q_no).strip()
+        try:
+            m_score = max(0.0, float(sr.get("max_score") if sr.get("max_score") is not None else 4.0))
+        except (TypeError, ValueError):
+            m_score = 4.0
+        subjective_regions.append(
+            {
+                "id": f"auto_subj_{idx}",
+                "question_no": q_no,
+                "question_label": q_label,
+                "question_type": q_type,
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "max_score": m_score,
+                "answer": "",
+                "rubric": "",
+            }
+        )
+
+    answer_key: list[dict[str, Any]] = []
+    for q_no in sorted(score_by_q.keys()):
+        answer_key.append(
+            {
+                "question_no": q_no,
+                "question_label": str(q_no),
+                "question_type": "choice",
+                "answer": "A",
+                "score": score_by_q[q_no],
+                "rubric": "",
+            }
+        )
+    for sr in sorted(subjective_regions, key=lambda s: s["question_no"]):
+        answer_key.append(
+            {
+                "question_no": sr["question_no"],
+                "question_label": sr["question_label"],
+                "question_type": sr["question_type"],
+                "answer": "",
+                "score": sr["max_score"],
+                "rubric": "",
+            }
+        )
+
+    return {
+        "method": "ai_vision",
+        "title_guess": str(parsed.get("title_guess") or "").strip(),
+        "subject_guess": str(parsed.get("subject_guess") or "").strip(),
+        "blocks": blocks,
+        "id_blocks": id_blocks,
+        "name_regions": name_regions,
+        "subjective_regions": subjective_regions,
+        "answer_key": answer_key,
+        "message": f"AI 已自动识别 {len(blocks)} 个选择题区、{len(id_blocks)} 个考号区、{len(subjective_regions)} 个非选择题区，请核对微调并保存",
+    }
+
+
+def ai_parse_sheet_to_designer(img_bgr: np.ndarray, settings: dict[str, str]) -> dict[str, Any]:
+    """Extract a clean SheetDesignerConfig from an uploaded reference sheet photo for template cloning."""
+    prompt = (
+        "你是一位专业答题卡排版分析师。请提取图中这张答题卡/试卷的版面结构，生成可重建同款排版的设计器配置 JSON：\n"
+        "1. 判断整体风格：红卡还是黑白卡 (theme: 'red' 或 'bw')，气泡形状是圆圈还是方框 (bubble_shape: 'circle' 或 'rect')；\n"
+        "2. 提取标题 (title)、副标题提示 (subtitle)、学科 (subject)、顶部学生信息字段列表 (header_fields，如 ['班级', '姓名'])；\n"
+        "3. 若有 0-9 考号涂卡区，提取位数 id_digits（没有填 0）；\n"
+        "4. 提取选择题每个分栏 (choice_groups)：start_q、question_count、option_count、score_per_q（如第1栏1-12题，第2栏13-16题）；\n"
+        "5. 若下方有非选择题（如第Ⅱ卷填空、简答、读图题），提取 subjective_items：question_no、question_label（如 '17(1)'）、question_type（'blank' 或 'subjective'）、max_score、lines（留几行横线，读图或纯空白框填 0）、box_height（作图空白框高度像素 140~260，横线题填 0）、prompt_hint（简短作答提示）。\n\n"
+        "请严格返回 JSON 对象：\n"
+        "{\n"
+        '  "title": "学业质量检测答题卡",\n'
+        '  "subtitle": "第Ⅰ卷（选择题） · 请用 2B 铅笔将对应选项涂黑涂实",\n'
+        '  "subject": "历史",\n'
+        '  "theme": "bw",\n'
+        '  "bubble_shape": "circle",\n'
+        '  "show_fiducials": true,\n'
+        '  "header_fields": ["班级", "姓名"],\n'
+        '  "id_digits": 4,\n'
+        '  "id_title": "考号填涂区",\n'
+        '  "choice_section_title": "一、选择题",\n'
+        '  "choice_groups": [{"start_q": 1, "question_count": 12, "option_count": 4, "score_per_q": 3}, {"start_q": 13, "question_count": 4, "option_count": 4, "score_per_q": 3}],\n'
+        '  "subjective_section_title": "二、非选择题",\n'
+        '  "subjective_items": [{"question_no": 17, "question_label": "17(1)", "question_type": "subjective", "max_score": 14, "lines": 4, "box_height": 0, "prompt_hint": "答："}]\n'
+        "}"
+    )
+
+    parsed, _ = call_vision_model_json(img_bgr, prompt, settings, timeout_sec=60.0)
+    theme = "red" if str(parsed.get("theme") or "bw").lower() == "red" else "bw"
+    bubble_shape = "rect" if str(parsed.get("bubble_shape") or "circle").lower() == "rect" else "circle"
+    raw_fields = parsed.get("header_fields") if isinstance(parsed.get("header_fields"), list) else ["班级", "姓名"]
+    header_fields = [str(f).strip() for f in raw_fields if str(f).strip()][:5] or ["班级", "姓名"]
+
+    try:
+        id_digits = max(0, min(12, int(parsed.get("id_digits") if parsed.get("id_digits") is not None else 4)))
+    except (TypeError, ValueError):
+        id_digits = 0
+
+    raw_groups = parsed.get("choice_groups") if isinstance(parsed.get("choice_groups"), list) else []
+    choice_groups: list[dict[str, Any]] = []
+    running_q = 1
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            continue
+        sq = max(1, int(g.get("start_q") or running_q))
+        qc = max(1, min(60, int(g.get("question_count") or 5)))
+        oc = max(2, min(8, int(g.get("option_count") or 4)))
+        spq = max(0.5, float(g.get("score_per_q") or 2.0))
+        choice_groups.append({"start_q": sq, "question_count": qc, "option_count": oc, "score_per_q": spq})
+        running_q = sq + qc
+
+    if not choice_groups:
+        choice_groups = [{"start_q": 1, "question_count": 10, "option_count": 4, "score_per_q": 2.0}]
+        running_q = 11
+
+    raw_subjs = parsed.get("subjective_items") if isinstance(parsed.get("subjective_items"), list) else []
+    subjective_items: list[dict[str, Any]] = []
+    for idx, s in enumerate(raw_subjs):
+        if not isinstance(s, dict):
+            continue
+        qn = max(1, int(s.get("question_no") or (running_q + idx)))
+        qlbl = str(s.get("question_label") or qn).strip()
+        qtype = "blank" if str(s.get("question_type") or "").lower() == "blank" else "subjective"
+        ms = max(0.5, float(s.get("max_score") or 4.0))
+        lines = max(0, min(16, int(s.get("lines") if s.get("lines") is not None else 3)))
+        box_h = max(0, min(420, int(s.get("box_height") if s.get("box_height") is not None else 0)))
+        if lines == 0 and box_h == 0:
+            box_h = 180
+        subjective_items.append(
+            {
+                "question_no": qn,
+                "question_label": qlbl,
+                "question_type": qtype,
+                "max_score": ms,
+                "lines": lines,
+                "box_height": box_h,
+                "prompt_hint": str(s.get("prompt_hint") or "").strip(),
+            }
+        )
+
+    return {
+        "title": str(parsed.get("title") or "自定义测验答题卡").strip(),
+        "subtitle": str(parsed.get("subtitle") or "请使用 2B 铅笔将对应选项涂黑涂实，勿折叠或污损定位角标").strip(),
+        "subject": str(parsed.get("subject") or "").strip(),
+        "theme": theme,
+        "bubble_shape": bubble_shape,
+        "show_fiducials": bool(parsed.get("show_fiducials", True)),
+        "header_fields": header_fields,
+        "id_digits": id_digits,
+        "id_title": str(parsed.get("id_title") or "考号填涂区").strip(),
+        "choice_section_title": str(parsed.get("choice_section_title") or "一、选择题").strip(),
+        "choice_groups": choice_groups,
+        "subjective_section_title": str(parsed.get("subjective_section_title") or "二、非选择题").strip(),
+        "subjective_items": subjective_items,
+    }

@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, Check, Copy, FileUp, Plus, Save, Sparkles, Trash2 } from 'lucide-react'
+import { ArrowLeft, Check, Copy, Eye, FileUp, Palette, Plus, Save, Sparkles, Trash2, Wand2, X } from 'lucide-react'
 import { api } from '../api'
+import { SheetDesignerModal } from '../components/SheetDesignerModal'
 import { TemplateCanvas } from '../components/TemplateCanvas'
-import type { AnswerKeyItem, BubbleBlock, ExamItem, NameRegion } from '../types'
+import type { AnswerKeyItem, BubbleBlock, ExamItem, IdBubbleBlock, NameRegion, SubjectiveRegion } from '../types'
 
 interface Props {
   examIdParam?: number
@@ -27,13 +28,74 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
   const [title, setTitle] = useState('')
   const [subject, setSubject] = useState('')
   const [blocks, setBlocks] = useState<BubbleBlock[]>([])
+  const [idBlocks, setIdBlocks] = useState<IdBubbleBlock[]>([])
   const [nameRegions, setNameRegions] = useState<NameRegion[]>([])
+  const [subjectiveRegions, setSubjectiveRegions] = useState<SubjectiveRegion[]>([])
   const [answerKey, setAnswerKey] = useState<AnswerKeyItem[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [quickAnswerStr, setQuickAnswerStr] = useState('')
   const [defaultScore, setDefaultScore] = useState('2')
   const [saving, setSaving] = useState(false)
   const [saveNotice, setSaveNotice] = useState('')
+  const [designerOpen, setDesignerOpen] = useState(false)
+  const [autoDetecting, setAutoDetecting] = useState(false)
+  const [creatingFromPhoto, setCreatingFromPhoto] = useState(false)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewResult, setPreviewResult] = useState<{
+    answers: Array<{ question_no: number; selected: string; standard_answer: string; status: string; is_correct: boolean }>
+    id_read_result: { student_no: string; confidence: number; needs_review: boolean }
+    preview_image_data_url: string
+  } | null>(null)
+
+  const nudgeSelectedBox = (axis: 'x' | 'y', sign: 1 | -1) => {
+    if (!selectedId) return
+    const blk = blocks.find((b) => b.id === selectedId)
+    if (blk) {
+      const rows = blk.direction === 'horizontal' ? blk.question_count : blk.option_count
+      const cols = blk.direction === 'horizontal' ? blk.option_count : blk.question_count
+      const step = axis === 'y' ? (blk.h / Math.max(1, rows)) * 0.5 : (blk.w / Math.max(1, cols)) * 0.5
+      setBlocks((prev) =>
+        prev.map((b) => {
+          if (b.id !== blk.id) return b
+          const nx = axis === 'x' ? Math.max(0, Math.min(1 - b.w, b.x + sign * step)) : b.x
+          const ny = axis === 'y' ? Math.max(0, Math.min(1 - b.h, b.y + sign * step)) : b.y
+          return { ...b, x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)) }
+        }),
+      )
+      return
+    }
+    const idb = idBlocks.find((b) => b.id === selectedId)
+    if (idb) {
+      const rows = idb.direction === 'vertical' ? 10 : idb.digits
+      const cols = idb.direction === 'vertical' ? idb.digits : 10
+      const step = axis === 'y' ? (idb.h / Math.max(1, rows)) * 0.5 : (idb.w / Math.max(1, cols)) * 0.5
+      setIdBlocks((prev) =>
+        prev.map((b) => {
+          if (b.id !== idb.id) return b
+          const nx = axis === 'x' ? Math.max(0, Math.min(1 - b.w, b.x + sign * step)) : b.x
+          const ny = axis === 'y' ? Math.max(0, Math.min(1 - b.h, b.y + sign * step)) : b.y
+          return { ...b, x: Number(nx.toFixed(4)), y: Number(ny.toFixed(4)) }
+        }),
+      )
+    }
+  }
+
+  const handlePreviewDetect = async () => {
+    if (!activeExam || !activeExam.blank_image_url) return
+    setPreviewLoading(true)
+    try {
+      const res = await api.previewExamDetect(activeExam.id, {
+        blocks,
+        id_blocks: idBlocks,
+        answer_key: answerKey,
+      })
+      setPreviewResult(res)
+    } catch (err: any) {
+      setSaveNotice(`试判预览失败：${err.message}`)
+    } finally {
+      setPreviewLoading(false)
+    }
+  }
 
   const loadList = async () => {
     const list = await api.listExams()
@@ -45,10 +107,14 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
     setActiveExam(ex)
     setTitle(ex.title)
     setSubject(ex.subject)
-    setBlocks(ex.blocks)
-    setNameRegions(ex.name_regions)
-    setAnswerKey(ex.answer_key)
-    setSelectedId(ex.blocks[0]?.id || ex.name_regions[0]?.id || null)
+    setBlocks(ex.blocks || [])
+    setIdBlocks(ex.id_blocks || [])
+    setNameRegions(ex.name_regions || [])
+    setSubjectiveRegions(ex.subjective_regions || [])
+    setAnswerKey(ex.answer_key || [])
+    setSelectedId(
+      ex.blocks?.[0]?.id || ex.id_blocks?.[0]?.id || ex.name_regions?.[0]?.id || ex.subjective_regions?.[0]?.id || null,
+    )
   }
 
   useEffect(() => {
@@ -162,6 +228,62 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
     e.target.value = ''
   }
 
+  const handleCreateFromPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    setCreatingFromPhoto(true)
+    try {
+      const baseName = file.name.replace(/\.[^.]+$/, '') || '自动识别答题卡模板'
+      const created = await api.createExam(baseName, '', 'omr')
+      const detected = await api.autoDetectLayout(created.id, file)
+      await api.updateExam(created.id, {
+        title: detected.title_guess || baseName,
+        subject: detected.subject_guess || '',
+        blocks: detected.blocks || [],
+        id_blocks: detected.id_blocks || [],
+        name_regions: detected.name_regions || [],
+        subjective_regions: detected.subjective_regions || [],
+        answer_key: detected.answer_key || [],
+      })
+      navigate(`/exams/${created.id}`)
+    } catch (err: any) {
+      window.alert(`自动建模板失败：${err.message}`)
+    } finally {
+      setCreatingFromPhoto(false)
+      e.target.value = ''
+    }
+  }
+
+  const handleAutoDetectInEditor = async () => {
+    if (!activeExam || !activeExam.blank_image_url) return
+    setAutoDetecting(true)
+    setSaveNotice('')
+    try {
+      const detected = await api.autoDetectLayout(activeExam.id)
+      setBlocks(detected.blocks || [])
+      setIdBlocks(detected.id_blocks || [])
+      setNameRegions(detected.name_regions || [])
+      setSubjectiveRegions(detected.subjective_regions || [])
+      if (detected.answer_key?.length) {
+        setAnswerKey(detected.answer_key)
+      }
+      if (!title.trim() && detected.title_guess) setTitle(detected.title_guess)
+      if (!subject.trim() && detected.subject_guess) setSubject(detected.subject_guess)
+      setSelectedId(
+        detected.blocks?.[0]?.id ||
+          detected.id_blocks?.[0]?.id ||
+          detected.name_regions?.[0]?.id ||
+          detected.subjective_regions?.[0]?.id ||
+          null,
+      )
+      setSaveNotice(detected.message || '已完成自动识别，请微调核对后点击保存')
+    } catch (err: any) {
+      setSaveNotice(`识别失败：${err.message}`)
+    } finally {
+      setAutoDetecting(false)
+    }
+  }
+
   // All question numbers defined by current blocks
   const blockQuestionMeta = useMemo(() => {
     const map = new Map<number, number>() // q_no -> option_count
@@ -176,11 +298,27 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
   const syncAnswerKeyFromBlocks = () => {
     const perQScore = Math.max(0.5, Number(defaultScore) || 2)
     const existingMap = new Map(answerKey.map((a) => [a.question_no, a]))
-    const next: AnswerKeyItem[] = blockQuestionMeta.map(([qNo]) => {
+    const nextChoice: AnswerKeyItem[] = blockQuestionMeta.map(([qNo]) => {
       const prev = existingMap.get(qNo)
-      return prev || { question_no: qNo, answer: 'A', score: perQScore }
+      return prev
+        ? { ...prev, question_type: 'choice', question_label: prev.question_label || String(qNo) }
+        : { question_no: qNo, question_label: String(qNo), question_type: 'choice', answer: 'A', score: perQScore, rubric: '' }
     })
-    setAnswerKey(next)
+    const choiceSet = new Set(nextChoice.map((c) => c.question_no))
+    const nextSubj: AnswerKeyItem[] = subjectiveRegions
+      .filter((sr) => !choiceSet.has(sr.question_no))
+      .map((sr) => {
+        const prev = existingMap.get(sr.question_no)
+        return {
+          question_no: sr.question_no,
+          question_label: sr.question_label || prev?.question_label || String(sr.question_no),
+          question_type: sr.question_type || 'subjective',
+          answer: sr.answer || prev?.answer || '',
+          score: sr.max_score ?? prev?.score ?? 4,
+          rubric: sr.rubric || prev?.rubric || '',
+        }
+      })
+    setAnswerKey([...nextChoice, ...nextSubj].sort((a, b) => a.question_no - b.question_no))
   }
 
   const applyQuickAnswers = () => {
@@ -189,21 +327,26 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
     const perQScore = Math.max(0.5, Number(defaultScore) || 2)
     const qList = blockQuestionMeta.length > 0 ? blockQuestionMeta.map(([q]) => q) : letters.map((_, idx) => idx + 1)
     const existingMap = new Map(answerKey.map((a) => [a.question_no, a]))
+    const qSet = new Set(qList)
+    const keptSubj = answerKey.filter((a) => a.question_type && a.question_type !== 'choice' && !qSet.has(a.question_no))
 
-    const next: AnswerKeyItem[] = qList.map((qNo, idx) => {
+    const nextChoice: AnswerKeyItem[] = qList.map((qNo, idx) => {
       const prev = existingMap.get(qNo)
       return {
         question_no: qNo,
+        question_label: prev?.question_label || String(qNo),
+        question_type: 'choice',
         answer: letters[idx] || prev?.answer || 'A',
         score: prev?.score || perQScore,
+        rubric: '',
       }
     })
-    setAnswerKey(next)
+    setAnswerKey([...nextChoice, ...keptSubj].sort((a, b) => a.question_no - b.question_no))
   }
 
   const applyUniformScore = () => {
     const perQScore = Math.max(0.5, Number(defaultScore) || 2)
-    setAnswerKey((prev) => prev.map((k) => ({ ...k, score: perQScore })))
+    setAnswerKey((prev) => prev.map((k) => (!k.question_type || k.question_type === 'choice' ? { ...k, score: perQScore } : k)))
   }
 
   const duplicateBlock = (block: BubbleBlock) => {
@@ -243,18 +386,53 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
     setSaving(true)
     setSaveNotice('')
     try {
-      // Ensure answer_key covers all block questions if user hasn't synced yet
-      let keyToSave = answerKey
-      if (keyToSave.length === 0 && blockQuestionMeta.length > 0) {
+      const keyMap = new Map(answerKey.map((a) => [a.question_no, a]))
+      let keyToSave = [...answerKey]
+      if (keyToSave.length === 0 && (blockQuestionMeta.length > 0 || subjectiveRegions.length > 0)) {
         const perQScore = Math.max(0.5, Number(defaultScore) || 2)
-        keyToSave = blockQuestionMeta.map(([qNo]) => ({ question_no: qNo, answer: 'A', score: perQScore }))
-        setAnswerKey(keyToSave)
+        keyToSave = blockQuestionMeta.map(([qNo]) => ({
+          question_no: qNo,
+          question_label: String(qNo),
+          question_type: 'choice' as const,
+          answer: 'A',
+          score: perQScore,
+          rubric: '',
+        }))
       }
+      // Ensure subjective regions exist in answer_key and match latest properties
+      const syncedSubjRegions = subjectiveRegions.map((sr) => {
+        const k = keyMap.get(sr.question_no)
+        if (!k) {
+          keyToSave.push({
+            question_no: sr.question_no,
+            question_label: sr.question_label || String(sr.question_no),
+            question_type: sr.question_type,
+            answer: sr.answer,
+            score: sr.max_score,
+            rubric: sr.rubric,
+          })
+          return sr
+        }
+        return {
+          ...sr,
+          question_label: k.question_label || sr.question_label,
+          question_type: k.question_type === 'blank' ? ('blank' as const) : ('subjective' as const),
+          max_score: Number(k.score ?? sr.max_score),
+          answer: k.answer || sr.answer,
+          rubric: k.rubric || sr.rubric,
+        }
+      })
+      keyToSave.sort((a, b) => a.question_no - b.question_no)
+      setAnswerKey(keyToSave)
+      setSubjectiveRegions(syncedSubjRegions)
+
       const updated = await api.updateExam(activeExam.id, {
         title,
         subject,
         blocks,
+        id_blocks: idBlocks,
         name_regions: nameRegions,
+        subjective_regions: syncedSubjRegions,
         answer_key: keyToSave,
       })
       setActiveExam(updated)
@@ -266,7 +444,9 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
   }
 
   const selectedBlock = blocks.find((b) => b.id === selectedId) || null
+  const selectedIdBlock = idBlocks.find((b) => b.id === selectedId) || null
   const selectedNameReg = nameRegions.find((r) => r.id === selectedId) || null
+  const selectedSubj = subjectiveRegions.find((s) => s.id === selectedId) || null
 
   // List View
   if (!examIdParam) {
@@ -275,7 +455,22 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-bold text-slate-900">测验模板与标准答案</h1>
-            <p className="text-xs text-slate-500 mt-0.5">上传空白试卷后框选涂卡区与手写姓名区，同一套模板可复用于多个班级。</p>
+            <p className="text-xs text-slate-500 mt-0.5">支持上传答题卡一键自动建模板、混批考号/主观题，以及自定义答题卡设计打印。</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold cursor-pointer shadow-xs">
+              <Wand2 className="w-4 h-4" />
+              {creatingFromPhoto ? '正在识别答题卡版面...' : '📤 上传答题卡 · 一键自动建模板'}
+              <input type="file" accept="image/*,.pdf" disabled={creatingFromPhoto} onChange={handleCreateFromPhoto} className="hidden" />
+            </label>
+            <button
+              type="button"
+              onClick={() => setDesignerOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shadow-xs"
+            >
+              <Palette className="w-4 h-4" />
+              🎨 自定义答题卡设计器
+            </button>
           </div>
         </div>
 
@@ -376,7 +571,9 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
                     <div className="font-semibold text-slate-900">{ex.title}</div>
                     <div className="text-xs text-slate-500 mt-1">
                       {ex.subject ? `${ex.subject} · ` : ''}
-                      {ex.exam_mode === 'homework_ai' ? '全题型直批 · ' : `${ex.blocks.length} 个涂卡区块 · `}
+                      {ex.exam_mode === 'homework_ai'
+                        ? '全题型直批 · '
+                        : `${ex.blocks.length} 涂卡区${ex.id_blocks?.length ? ` · ${ex.id_blocks.length} 考号区` : ''}${ex.subjective_regions?.length ? ` · ${ex.subjective_regions.length} 主观区` : ''} · `}
                       {ex.answer_key.length} 题（满分 {ex.total_score} 分）
                     </div>
                   </div>
@@ -395,6 +592,15 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
               </div>
             ))}
           </div>
+        )}
+        {designerOpen && (
+          <SheetDesignerModal
+            onClose={() => setDesignerOpen(false)}
+            onSaved={(saved) => {
+              setDesignerOpen(false)
+              navigate(`/exams/${saved.id}`)
+            }}
+          />
         )}
       </div>
     )
@@ -442,11 +648,43 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
             </span>
           )}
           {activeExam.exam_mode !== 'homework_ai' && (
-            <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer">
-              <FileUp className="w-4 h-4" />
-              {activeExam.blank_image_url ? '更换空白基准卷' : '上传空白基准卷'}
-              <input type="file" accept="image/*,.pdf" onChange={handleUploadBlank} className="hidden" />
-            </label>
+            <>
+              <button
+                type="button"
+                onClick={() => setDesignerOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium"
+              >
+                <Palette className="w-3.5 h-3.5" />
+                自定义设计器
+              </button>
+              {activeExam.blank_image_url && (
+                <>
+                  <button
+                    type="button"
+                    disabled={previewLoading}
+                    onClick={handlePreviewDetect}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    {previewLoading ? '试判中...' : '试判预览'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={autoDetecting}
+                    onClick={handleAutoDetectInEditor}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-medium"
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                    {autoDetecting ? '正在识别...' : '自动识别布局并画框'}
+                  </button>
+                </>
+              )}
+              <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer">
+                <FileUp className="w-4 h-4" />
+                {activeExam.blank_image_url ? '更换空白基准卷' : '上传空白基准卷'}
+                <input type="file" accept="image/*,.pdf" onChange={handleUploadBlank} className="hidden" />
+              </label>
+            </>
           )}
           <button
             onClick={handleSaveExam}
@@ -649,11 +887,15 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
             <TemplateCanvas
               imageUrl={activeExam.blank_image_url}
               blocks={blocks}
+              idBlocks={idBlocks}
               nameRegions={nameRegions}
+              subjectiveRegions={subjectiveRegions}
               selectedId={selectedId}
               onSelect={setSelectedId}
               onChangeBlocks={setBlocks}
+              onChangeIdBlocks={setIdBlocks}
               onChangeNameRegions={setNameRegions}
+              onChangeSubjectiveRegions={setSubjectiveRegions}
             />
           </div>
 
@@ -664,7 +906,7 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-900">选中区域参数</h3>
                 <span className="text-xs text-slate-400">
-                  共 {blocks.length} 涂卡区 / {nameRegions.length} 姓名区
+                  {blocks.length} 涂卡 / {idBlocks.length} 考号 / {subjectiveRegions.length} 主观 / {nameRegions.length} 姓名
                 </span>
               </div>
 
@@ -768,6 +1010,16 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
                     />
                   </div>
 
+                  <div>
+                    <label className="block text-slate-600 mb-1">快捷微调（1秒对齐气泡中心）</label>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      <button type="button" onClick={() => nudgeSelectedBox('y', -1)} className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100">↑ 半行</button>
+                      <button type="button" onClick={() => nudgeSelectedBox('y', 1)} className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100">↓ 半行</button>
+                      <button type="button" onClick={() => nudgeSelectedBox('x', -1)} className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100">← 半格</button>
+                      <button type="button" onClick={() => nudgeSelectedBox('x', 1)} className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100">→ 半格</button>
+                    </div>
+                  </div>
+
                   <div className="flex gap-2 pt-1">
                     <button
                       type="button"
@@ -788,6 +1040,204 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
                       删除
                     </button>
                   </div>
+                </div>
+              ) : selectedIdBlock ? (
+                <div className="space-y-3 text-xs">
+                  <div>
+                    <label className="block text-slate-600 mb-1">考号区标签</label>
+                    <input
+                      type="text"
+                      value={selectedIdBlock.label}
+                      onChange={(e) =>
+                        setIdBlocks((prev) =>
+                          prev.map((b) => (b.id === selectedIdBlock.id ? { ...b, label: e.target.value } : b)),
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-slate-600 mb-1">考号位数</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={16}
+                        value={selectedIdBlock.digits}
+                        onChange={(e) =>
+                          setIdBlocks((prev) =>
+                            prev.map((b) =>
+                              b.id === selectedIdBlock.id
+                                ? { ...b, digits: Math.max(1, Math.min(16, Number(e.target.value) || 4)) }
+                                : b,
+                            ),
+                          )
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-600 mb-1">排列方向</label>
+                      <select
+                        value={selectedIdBlock.direction}
+                        onChange={(e) =>
+                          setIdBlocks((prev) =>
+                            prev.map((b) =>
+                              b.id === selectedIdBlock.id
+                                ? { ...b, direction: e.target.value as 'vertical' | 'horizontal' }
+                                : b,
+                            ),
+                          )
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white"
+                      >
+                        <option value="vertical">竖列（每列一位 0-9）</option>
+                        <option value="horizontal">横行（每行一位 0-9）</option>
+                      </select>
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={selectedIdBlock.zero_first}
+                      onChange={(e) =>
+                        setIdBlocks((prev) =>
+                          prev.map((b) =>
+                            b.id === selectedIdBlock.id ? { ...b, zero_first: e.target.checked } : b,
+                          ),
+                        )
+                      }
+                    />
+                    <span>数字从 0 开始（0-9；不勾则为 1-9,0）</span>
+                  </label>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <button type="button" onClick={() => nudgeSelectedBox('y', -1)} className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100">↑ 半行</button>
+                    <button type="button" onClick={() => nudgeSelectedBox('y', 1)} className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100">↓ 半行</button>
+                    <button type="button" onClick={() => nudgeSelectedBox('x', -1)} className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100">← 半格</button>
+                    <button type="button" onClick={() => nudgeSelectedBox('x', 1)} className="px-2 py-1 rounded border border-slate-200 hover:bg-slate-100">→ 半格</button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIdBlocks((prev) => prev.filter((b) => b.id !== selectedIdBlock.id))
+                      setSelectedId(null)
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-medium"
+                  >
+                    删除此考号区
+                  </button>
+                </div>
+              ) : selectedSubj ? (
+                <div className="space-y-2.5 text-xs">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-slate-600 mb-1">数字题号</label>
+                      <input
+                        type="number"
+                        min={1}
+                        value={selectedSubj.question_no}
+                        onChange={(e) => {
+                          const qNo = Math.max(1, Number(e.target.value) || 1)
+                          setSubjectiveRegions((prev) =>
+                            prev.map((s) => (s.id === selectedSubj.id ? { ...s, question_no: qNo } : s)),
+                          )
+                        }}
+                        className="w-full rounded-lg border border-slate-300 px-2 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-600 mb-1">显示题号</label>
+                      <input
+                        value={selectedSubj.question_label}
+                        onChange={(e) =>
+                          setSubjectiveRegions((prev) =>
+                            prev.map((s) => (s.id === selectedSubj.id ? { ...s, question_label: e.target.value } : s)),
+                          )
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-2 py-1.5"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-600 mb-1">满分</label>
+                      <input
+                        type="number"
+                        step={0.5}
+                        min={0}
+                        value={selectedSubj.max_score}
+                        onChange={(e) => {
+                          const sc = Math.max(0, Number(e.target.value) || 0)
+                          setSubjectiveRegions((prev) =>
+                            prev.map((s) => (s.id === selectedSubj.id ? { ...s, max_score: sc } : s)),
+                          )
+                          setAnswerKey((prev) =>
+                            prev.map((k) => (k.question_no === selectedSubj.question_no ? { ...k, score: sc } : k)),
+                          )
+                        }}
+                        className="w-full rounded-lg border border-slate-300 px-2 py-1.5"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">题型</label>
+                    <select
+                      value={selectedSubj.question_type}
+                      onChange={(e) => {
+                        const qt = e.target.value as 'blank' | 'subjective'
+                        setSubjectiveRegions((prev) =>
+                          prev.map((s) => (s.id === selectedSubj.id ? { ...s, question_type: qt } : s)),
+                        )
+                      }}
+                      className="w-full rounded-lg border border-slate-300 px-2 py-1.5 bg-white"
+                    >
+                      <option value="subjective">材料简答 / 读图作答</option>
+                      <option value="blank">填空题</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">标准答案 / 参考要点</label>
+                    <textarea
+                      rows={2}
+                      value={selectedSubj.answer}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setSubjectiveRegions((prev) =>
+                          prev.map((s) => (s.id === selectedSubj.id ? { ...s, answer: val } : s)),
+                        )
+                        setAnswerKey((prev) =>
+                          prev.map((k) => (k.question_no === selectedSubj.question_no ? { ...k, answer: val } : k)),
+                        )
+                      }}
+                      placeholder="输入采分参考答案（留空则由AI结合题干评估）"
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">评分采分点说明（可选）</label>
+                    <input
+                      value={selectedSubj.rubric}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setSubjectiveRegions((prev) =>
+                          prev.map((s) => (s.id === selectedSubj.id ? { ...s, rubric: val } : s)),
+                        )
+                        setAnswerKey((prev) =>
+                          prev.map((k) => (k.question_no === selectedSubj.question_no ? { ...k, rubric: val } : k)),
+                        )
+                      }}
+                      placeholder="例：核心思想6分，意义8分"
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubjectiveRegions((prev) => prev.filter((s) => s.id !== selectedSubj.id))
+                      setSelectedId(null)
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-medium"
+                  >
+                    删除此非选择题区
+                  </button>
                 </div>
               ) : selectedNameReg ? (
                 <div className="space-y-3 text-xs">
@@ -817,7 +1267,7 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
                 </div>
               ) : (
                 <p className="text-xs text-slate-400">
-                  在左侧空白卷上拖拽框选「涂卡区块」和「姓名/学号区」，或点击已有方框调整参数。
+                  在左侧空白卷上拖拽框选「涂卡题块」「考号涂卡区」「姓名手写区」「非选择题区」，或点击已有方框调整参数。
                 </p>
               )}
             </div>
@@ -883,6 +1333,51 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
               ) : (
                 <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 border border-slate-100 rounded-lg">
                   {answerKey.map((item) => {
+                    const isChoice = !item.question_type || item.question_type === 'choice'
+                    if (!isChoice) {
+                      return (
+                        <div key={item.question_no} className="px-3 py-2 text-xs space-y-1 bg-purple-50/40">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-purple-900">
+                              Q{item.question_label || item.question_no}（非选择）
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="number"
+                                step="0.5"
+                                min="0"
+                                value={item.score}
+                                onChange={(e) => {
+                                  const sc = Math.max(0, Number(e.target.value) || 0)
+                                  setAnswerKey((prev) =>
+                                    prev.map((k) => (k.question_no === item.question_no ? { ...k, score: sc } : k)),
+                                  )
+                                  setSubjectiveRegions((prev) =>
+                                    prev.map((s) => (s.question_no === item.question_no ? { ...s, max_score: sc } : s)),
+                                  )
+                                }}
+                                className="w-12 rounded border border-slate-200 px-1.5 py-0.5 text-center bg-white"
+                              />
+                              <span className="text-slate-400">分</span>
+                            </div>
+                          </div>
+                          <input
+                            value={item.answer}
+                            onChange={(e) => {
+                              const val = e.target.value
+                              setAnswerKey((prev) =>
+                                prev.map((k) => (k.question_no === item.question_no ? { ...k, answer: val } : k)),
+                              )
+                              setSubjectiveRegions((prev) =>
+                                prev.map((s) => (s.question_no === item.question_no ? { ...s, answer: val } : s)),
+                              )
+                            }}
+                            placeholder="参考答案 / 采分点..."
+                            className="w-full rounded border border-purple-200 px-2 py-1 bg-white"
+                          />
+                        </div>
+                      )
+                    }
                     const optCount = blockQuestionMeta.find(([q]) => q === item.question_no)?.[1] || 4
                     const opts = LETTERS.slice(0, optCount).split('')
                     return (
@@ -932,6 +1427,73 @@ export const ExamsPage: React.FC<Props> = ({ examIdParam, navigate }) => {
                   })}
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+      {designerOpen && (
+        <SheetDesignerModal
+          targetExam={activeExam}
+          onClose={() => setDesignerOpen(false)}
+          onSaved={(saved) => {
+            setDesignerOpen(false)
+            setActiveExam(saved)
+            setTitle(saved.title)
+            setSubject(saved.subject)
+            setBlocks(saved.blocks || [])
+            setIdBlocks(saved.id_blocks || [])
+            setNameRegions(saved.name_regions || [])
+            setSubjectiveRegions(saved.subjective_regions || [])
+            setAnswerKey(saved.answer_key || [])
+            setSelectedId(saved.blocks?.[0]?.id || saved.id_blocks?.[0]?.id || null)
+            setSaveNotice('自定义答题卡已应用并完成自动标定')
+          }}
+        />
+      )}
+      {previewResult && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPreviewResult(null)
+          }}
+        >
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">当前框选试判预览（去红通道 + 内掩码自校准）</h3>
+                <p className="text-xs text-slate-500">
+                  {previewResult.id_read_result?.student_no
+                    ? `识别考号：${previewResult.id_read_result.student_no} · `
+                    : ''}
+                  共读取 {previewResult.answers.length} 道客观题，请检查框体是否准确对齐第 1 题及各选项中心
+                </p>
+              </div>
+              <button onClick={() => setPreviewResult(null)} className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+              <div className="lg:col-span-8 bg-slate-200/70 overflow-auto p-4 flex justify-center">
+                <img src={previewResult.preview_image_data_url} alt="试判预览图" className="max-w-full h-auto rounded-lg shadow bg-white" />
+              </div>
+              <div className="lg:col-span-4 overflow-y-auto p-4 space-y-2 border-l border-slate-200 text-xs">
+                {previewResult.id_read_result?.student_no && (
+                  <div className="p-2.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-900 font-semibold">
+                    考号涂卡识别：{previewResult.id_read_result.student_no}
+                  </div>
+                )}
+                <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                  {previewResult.answers.map((a) => (
+                    <div key={a.question_no} className="px-3 py-1.5 flex items-center justify-between">
+                      <span className="font-bold text-slate-700">第 {a.question_no} 题</span>
+                      <span className={`font-mono font-bold ${a.selected ? 'text-emerald-700' : 'text-amber-600'}`}>
+                        识别: {a.selected || '未涂'}
+                      </span>
+                      <span className="text-slate-400">标答: {a.standard_answer || '-'}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
         </div>

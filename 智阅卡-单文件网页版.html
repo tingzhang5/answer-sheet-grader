@@ -386,6 +386,16 @@ button {
   background: #ede9fe;
 }
 
+.btn-blue {
+  background: #0284c7;
+  color: #fff;
+  border-color: #0284c7;
+}
+
+.btn-blue:hover:not(:disabled) {
+  background: #0369a1;
+}
+
 .btn-danger-ghost {
   border-color: transparent;
   background: transparent;
@@ -592,6 +602,29 @@ tr:hover td {
   border-color: #b45309;
   box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
 }
+
+.tmpl-box.id-box {
+  border-color: #0284c7;
+  background: rgba(14, 165, 233, 0.10);
+}
+.tmpl-box.id-box.selected {
+  border-color: #0369a1;
+  box-shadow: 0 0 0 2px rgba(14, 165, 233, 0.35);
+}
+.id-box .tmpl-tag { background: #0284c7; }
+.id-box .resize-handle { background: #0284c7; }
+
+.tmpl-box.subj-box {
+  border-style: dashed;
+  border-color: #7c3aed;
+  background: rgba(124, 58, 237, 0.10);
+}
+.tmpl-box.subj-box.selected {
+  border-color: #5b21b6;
+  box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.35);
+}
+.subj-box .tmpl-tag { background: #7c3aed; }
+.subj-box .resize-handle { background: #7c3aed; }
 
 .tmpl-tag {
   position: absolute;
@@ -1446,7 +1479,9 @@ const DB = {
       image_width: payload.image_width || 0,
       image_height: payload.image_height || 0,
       blocks: payload.blocks || [],
+      id_blocks: payload.id_blocks || [],
       name_regions: payload.name_regions || [],
+      subjective_regions: payload.subjective_regions || [],
       ref_corners: payload.ref_corners || null,
       has_fiducials: !!payload.has_fiducials,
       answer_key: payload.answer_key || [],
@@ -1462,12 +1497,20 @@ const DB = {
     const prev = await this.get('exams', examId);
     if (!prev) throw new Error('模板不存在');
     const answerKey = patch.answer_key !== undefined ? patch.answer_key : prev.answer_key;
+    const subjRegions = patch.subjective_regions !== undefined ? patch.subjective_regions : (prev.subjective_regions || []);
+    const keyQSet = new Set((answerKey || []).map((k) => Number(k.question_no)));
+    const extraSubjScore = (subjRegions || []).reduce(
+      (s, r) => s + (keyQSet.has(Number(r.question_no)) ? 0 : (Number(r.max_score) || 0)),
+      0,
+    );
     const totalScore = Number(
-      (answerKey || []).reduce((sum, k) => sum + (Number(k.score) || 0), 0).toFixed(2),
+      ((answerKey || []).reduce((sum, k) => sum + (Number(k.score) || 0), 0) + extraSubjScore).toFixed(2),
     );
     const updated = {
       ...prev,
       ...patch,
+      id_blocks: patch.id_blocks !== undefined ? patch.id_blocks : (prev.id_blocks || []),
+      subjective_regions: subjRegions,
       total_score: totalScore,
       updated_at: this.nowIso(),
     };
@@ -2379,7 +2422,14 @@ function normalizeRedChannelPatch(rgbaData, patchW, patchH, cellMaxSide) {
   const n = patchW * patchH;
   const redU8 = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
-    redU8[i] = rgbaData[i * 4]; // R channel in RGBA
+    const o = i * 4;
+    const r = rgbaData[o];
+    const g = rgbaData[o + 1];
+    const b = rgbaData[o + 2];
+    const maxGB = g > b ? g : b;
+    const excess = r > maxGB ? r - maxGB : 0;
+    const v = Math.round(r + excess * 0.95);
+    redU8[i] = v > 255 ? 255 : v;
   }
 
   const redBgSrc = medianBlur5x5(redU8, patchW, patchH);
@@ -2414,6 +2464,260 @@ function normalizeRedChannelPatch(rgbaData, patchW, patchH, cellMaxSide) {
     norm[i] = val;
   }
   return norm;
+}
+
+function computeInnerMaskScore(normPatch, pw, lx1, ly1, lx2, ly2) {
+  const cw = lx2 - lx1;
+  const ch = ly2 - ly1;
+  if (cw <= 0 || ch <= 0) return 0;
+  const useEllipse = cw > 2 && ch > 2;
+  const cy = (ch - 1) * 0.5;
+  const cx = (cw - 1) * 0.5;
+  const halfH = Math.max(1.0, ch * 0.5);
+  const halfW = Math.max(1.0, cw * 0.5);
+  let darkCount = 0;
+  let darkSum = 0;
+  let cnt = 0;
+  for (let y = 0; y < ch; y++) {
+    const ny = (y - cy) / halfH;
+    const ny2 = ny * ny;
+    const rowOff = (ly1 + y) * pw + lx1;
+    for (let x = 0; x < cw; x++) {
+      if (useEllipse) {
+        const nx = (x - cx) / halfW;
+        if (nx * nx + ny2 > 0.52) continue;
+      }
+      const d = Math.max(0, 240 - normPatch[rowOff + x]);
+      if (d > 32) darkCount++;
+      darkSum += d;
+      cnt++;
+    }
+  }
+  if (cnt === 0) return 0;
+  const darkRatio = darkCount / cnt;
+  const meanNorm = (darkSum / cnt) / 140.0;
+  return Math.min(1, 0.55 * darkRatio + 0.45 * Math.min(1, meanNorm));
+}
+
+function suppressRedForAiCanvas(srcCanvas) {
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const ctx = srcCanvas.getContext('2d', { willReadFrequently: true });
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+  const total = w * h;
+  let redCount = 0;
+  for (let i = 0; i < total; i++) {
+    const o = i * 4;
+    const r = data[o];
+    const g = data[o + 1];
+    const b = data[o + 2];
+    const maxGB = g > b ? g : b;
+    if (r - maxGB > 40 && r > 90) redCount++;
+  }
+  if (redCount / Math.max(1, total) <= 0.00025) return srcCanvas;
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const oCtx = out.getContext('2d');
+  const outData = oCtx.createImageData(w, h);
+  const dst = outData.data;
+  for (let i = 0; i < total; i++) {
+    const o = i * 4;
+    const r = data[o];
+    const g = data[o + 1];
+    const b = data[o + 2];
+    const maxGB = g > b ? g : b;
+    const excess = r > maxGB ? r - maxGB : 0;
+    const v = Math.min(255, Math.round(r + excess * 0.95));
+    dst[o] = v;
+    dst[o + 1] = v;
+    dst[o + 2] = v;
+    dst[o + 3] = 255;
+  }
+  oCtx.putImageData(outData, 0, 0);
+  return out;
+}
+
+function refineBlockBoundsToBubbles(canvas, x, y, w, h, rows, cols) {
+  const imgW = canvas.width || 0;
+  const imgH = canvas.height || 0;
+  if (imgW < 40 || imgH < 40 || rows < 2 || cols < 1) return [x, y, w, h];
+  const bxPx = x * imgW;
+  const byPx = y * imgH;
+  const bwPx = Math.max(8, w * imgW);
+  const bhPx = Math.max(8, h * imgH);
+  const estRowH = bhPx / rows;
+  const estColW = bwPx / cols;
+  if (estRowH < 5 || estColW < 5) return [x, y, w, h];
+
+  const winY1 = Math.max(0, Math.round(byPx - estRowH * 1.6));
+  const winY2 = Math.min(imgH, Math.round(byPx + bhPx + estRowH * 1.35));
+  const winX1 = Math.max(0, Math.round(bxPx - estColW * 0.6));
+  const winX2 = Math.min(imgW, Math.round(bxPx + bwPx + estColW * 0.6));
+  const pw = winX2 - winX1;
+  const ph = winY2 - winY1;
+  if (ph < Math.round(estRowH * rows * 0.6) || pw < Math.round(estColW * cols * 0.6)) return [x, y, w, h];
+
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const patchRgba = ctx.getImageData(winX1, winY1, pw, ph).data;
+  const norm = normalizeRedChannelPatch(patchRgba, pw, ph, Math.max(12, Math.round(Math.max(estRowH, estColW))));
+  const energy = new Float32Array(pw * ph);
+  for (let yy = 0; yy < ph; yy++) {
+    const rOff = yy * pw;
+    for (let xx = 0; xx < pw; xx++) {
+      const ink = Math.max(0, 236 - norm[rOff + xx]);
+      const dx = xx > 0 ? Math.abs(norm[rOff + xx] - norm[rOff + xx - 1]) : 0;
+      energy[rOff + xx] = ink + 0.35 * dx;
+    }
+  }
+
+  let lxIn1 = Math.max(0, Math.round((bxPx - winX1) + estColW * 0.12));
+  let lxIn2 = Math.min(pw, Math.round((bxPx + bwPx - winX1) - estColW * 0.12));
+  if (lxIn2 <= lxIn1 + 4) {
+    lxIn1 = Math.max(0, Math.round(bxPx - winX1));
+    lxIn2 = Math.min(pw, Math.round(bxPx + bwPx - winX1));
+  }
+  const spanX = Math.max(1, lxIn2 - lxIn1);
+  const rawProfY = new Float32Array(ph);
+  for (let yy = 0; yy < ph; yy++) {
+    const rOff = yy * pw;
+    let s = 0;
+    for (let xx = lxIn1; xx < lxIn2; xx++) s += energy[rOff + xx];
+    rawProfY[yy] = s / spanX;
+  }
+  const smooth1D = (arr, rad) => {
+    const out = new Float32Array(arr.length);
+    for (let i = 0; i < arr.length; i++) {
+      let s = 0;
+      let c = 0;
+      const a = Math.max(0, i - rad);
+      const b = Math.min(arr.length - 1, i + rad);
+      for (let j = a; j <= b; j++) { s += arr[j]; c++; }
+      out[i] = s / Math.max(1, c);
+    }
+    return out;
+  };
+  const buildCum = (arr) => {
+    const c = new Float64Array(arr.length + 1);
+    for (let i = 0; i < arr.length; i++) c[i + 1] = c[i] + arr[i];
+    return c;
+  };
+  const rangeMean = (cum, n, a, b) => {
+    const ia = Math.max(0, Math.min(n, Math.round(a)));
+    const ib = Math.max(0, Math.min(n, Math.round(b)));
+    return ib <= ia ? 0 : (cum[ib] - cum[ia]) / (ib - ia);
+  };
+
+  const profY = smooth1D(rawProfY, Math.max(1, Math.round(estRowH * 0.07)));
+  const cumY = buildCum(profY);
+  const relAiY = byPx - winY1;
+  const stepY = Math.max(1, Math.round(Math.max(1, estRowH * 0.06)));
+  const yMinCand = Math.max(0, relAiY - estRowH * 1.45);
+  const yMaxCand = Math.min(ph - rows * estRowH * 0.8, relAiY + estRowH * 1.1);
+
+  let bestYScore = -1e9;
+  let bestYTop = relAiY;
+  let bestRowStep = estRowH;
+  let foundY = false;
+
+  for (let si = 0; si < 13; si++) {
+    const rStep = estRowH * (0.82 + si * (0.38 / 12));
+    for (let yt = yMinCand; yt <= yMaxCand; yt += stepY) {
+      if (yt + rows * rStep > ph) break;
+      const rowVals = [];
+      for (let r = 0; r < rows; r++) {
+        rowVals.push(rangeMean(cumY, ph, yt + (r + 0.2) * rStep, yt + (r + 0.8) * rStep));
+      }
+      const sorted = [...rowVals].sort((a, b) => a - b);
+      const medE = sorted[Math.floor(sorted.length / 2)] || 0;
+      if (medE < 4.0) continue;
+      let gapSum = 0;
+      for (let r = 0; r <= rows; r++) {
+        gapSum += rangeMean(cumY, ph, yt + (r - 0.1) * rStep, yt + (r + 0.1) * rStep);
+      }
+      const gapMean = gapSum / (rows + 1);
+      let emptyPenSum = 0;
+      let bandSum = 0;
+      for (const rv of rowVals) {
+        bandSum += rv;
+        if (rv < 0.45 * medE) emptyPenSum += 0.45 * medE - rv;
+      }
+      const anchorPen = 0.03 * medE * Math.abs(yt - relAiY) / Math.max(1, estRowH);
+      const sc = (bandSum / rows) - 0.65 * gapMean - 2.2 * (emptyPenSum / rows) - anchorPen;
+      if (sc > bestYScore) {
+        bestYScore = sc;
+        bestYTop = yt;
+        bestRowStep = rStep;
+        foundY = true;
+      }
+    }
+  }
+  if (!foundY) return [x, y, w, h];
+
+  const vy1 = Math.max(0, Math.round(bestYTop));
+  const vy2 = Math.min(ph, Math.round(bestYTop + rows * bestRowStep));
+  const spanY = Math.max(1, vy2 - vy1);
+  const rawProfX = new Float32Array(pw);
+  for (let xx = 0; xx < pw; xx++) {
+    let s = 0;
+    for (let yy = vy1; yy < vy2; yy++) s += energy[yy * pw + xx];
+    rawProfX[xx] = s / spanY;
+  }
+  const profX = smooth1D(rawProfX, Math.max(1, Math.round(estColW * 0.07)));
+  const cumX = buildCum(profX);
+  const relAiX = bxPx - winX1;
+  const stepX = Math.max(1, Math.round(Math.max(1, estColW * 0.06)));
+  const xMinCand = Math.max(0, relAiX - estColW * 0.42);
+  const xMaxCand = Math.min(pw - cols * estColW * 0.8, relAiX + estColW * 0.55);
+
+  let bestXScore = -1e9;
+  let bestXLeft = relAiX;
+  let bestColStep = estColW;
+  let foundX = false;
+
+  for (let si = 0; si < 11; si++) {
+    const cStep = estColW * (0.85 + si * (0.32 / 10));
+    for (let xl = xMinCand; xl <= xMaxCand; xl += stepX) {
+      if (xl + cols * cStep > pw) break;
+      const colVals = [];
+      for (let c = 0; c < cols; c++) {
+        colVals.push(rangeMean(cumX, pw, xl + (c + 0.18) * cStep, xl + (c + 0.82) * cStep));
+      }
+      const sorted = [...colVals].sort((a, b) => a - b);
+      const medC = sorted[Math.floor(sorted.length / 2)] || 0;
+      if (medC < 3.5) continue;
+      let gapSum = 0;
+      for (let c = 0; c <= cols; c++) {
+        gapSum += rangeMean(cumX, pw, xl + (c - 0.1) * cStep, xl + (c + 0.1) * cStep);
+      }
+      const gapMean = gapSum / (cols + 1);
+      let emptyPenSum = 0;
+      let colSum = 0;
+      for (const cv of colVals) {
+        colSum += cv;
+        if (cv < 0.4 * medC) emptyPenSum += 0.4 * medC - cv;
+      }
+      const anchorPen = 0.05 * medC * Math.abs(xl - relAiX) / Math.max(1, estColW);
+      const sc = (colSum / cols) - 0.6 * gapMean - 1.8 * (emptyPenSum / cols) - anchorPen;
+      if (sc > bestXScore) {
+        bestXScore = sc;
+        bestXLeft = xl;
+        bestColStep = cStep;
+        foundX = true;
+      }
+    }
+  }
+
+  const finalX = foundX ? winX1 + bestXLeft : bxPx;
+  const finalW = foundX ? cols * bestColStep : bwPx;
+  const finalY = winY1 + bestYTop;
+  const finalH = rows * bestRowStep;
+  const nx = Math.max(0, Math.min(0.97, finalX / imgW));
+  const ny = Math.max(0, Math.min(0.97, finalY / imgH));
+  const nw = Math.max(0.015, Math.min(1 - nx, finalW / imgW));
+  const nh = Math.max(0.012, Math.min(1 - ny, finalH / imgH));
+  return [Number(nx.toFixed(4)), Number(ny.toFixed(4)), Number(nw.toFixed(4)), Number(nh.toFixed(4))];
 }
 
 function scoreSelectedAgainstKey(selected, stdAnsRaw, maxQScore, status, multiPartialCredit = true) {
@@ -2536,6 +2840,7 @@ function gradeBubbles(templateCanvas, alignedCanvas, blocks, answerKey, opts = {
   const marginThreshold = opts.marginThreshold ?? 0.09;
   const multiPartialCredit = opts.multiPartialCredit ?? true;
   const adaptiveOmr = opts.adaptiveOmr !== false;
+  const skipSet = opts.skipQuestionNos instanceof Set ? opts.skipQuestionNos : new Set(opts.skipQuestionNos || []);
 
   const tw = templateCanvas.width;
   const th = templateCanvas.height;
@@ -2575,17 +2880,24 @@ function gradeBubbles(templateCanvas, alignedCanvas, blocks, answerKey, opts = {
     const tmplNorm = normalizeRedChannelPatch(tmplPatch, pw, ph, cellMax);
     const studNorm = normalizeRedChannelPatch(studPatch, pw, ph, cellMax);
     const inkDiff = new Float32Array(pw * ph);
+    let absDiffSum = 0;
     for (let y = 0; y < ph; y++) {
       const sy = Math.max(0, Math.min(ph - 1, y + shift.dy));
       for (let x = 0; x < pw; x++) {
         const sx = Math.max(0, Math.min(pw - 1, x + shift.dx));
         const d = tmplNorm[y * pw + x] - studNorm[sy * pw + sx];
         inkDiff[y * pw + x] = d > 0 ? d : 0;
+        absDiffSum += d >= 0 ? d : -d;
       }
     }
+    const meanPatchDiff = (pw * ph) > 0 ? absDiffSum / (pw * ph) : 255;
 
+    const blockQsRaw = [];
+    let dirtyQCount = 0;
     for (const { qNo, opts: optBoxes } of computeCellBoxes(block, tw, th)) {
-      const rawScores = {};
+      const diffScores = {};
+      const innerRaws = {};
+      const tmplInners = [];
       for (const { label, box: [x1, y1, x2, y2] } of optBoxes) {
         const lx1 = Math.max(0, x1 - bx1);
         const ly1 = Math.max(0, y1 - by1);
@@ -2594,7 +2906,9 @@ function gradeBubbles(templateCanvas, alignedCanvas, blocks, answerKey, opts = {
         const cw = lx2 - lx1;
         const ch = ly2 - ly1;
         if (cw <= 0 || ch <= 0) {
-          rawScores[label] = 0;
+          diffScores[label] = 0;
+          innerRaws[label] = 0;
+          tmplInners.push(0);
           continue;
         }
         let darkW = 0;
@@ -2619,23 +2933,32 @@ function gradeBubbles(templateCanvas, alignedCanvas, blocks, answerKey, opts = {
         }
         const darkRatio = darkW / Math.max(1e-6, weightSum);
         const meanNorm = (sumW / Math.max(1e-6, weightSum)) / 145.0;
-        const scoreVal = Math.min(1.0, 0.55 * darkRatio + 0.45 * Math.min(1.0, meanNorm));
-        rawScores[label] = Number(scoreVal.toFixed(4));
+        diffScores[label] = Math.min(1.0, 0.55 * darkRatio + 0.45 * Math.min(1.0, meanNorm));
+        innerRaws[label] = computeInnerMaskScore(studNorm, pw, lx1, ly1, lx2, ly2);
+        tmplInners.push(computeInnerMaskScore(tmplNorm, pw, lx1, ly1, lx2, ly2));
       }
-
-      // Per-row noise floor cancellation when >= 3 options
-      const optScores = { ...rawScores };
-      const valsAsc = Object.values(rawScores).sort((a, b) => a - b);
-      if (adaptiveOmr && valsAsc.length >= 3) {
-        const rowFloor = Math.min(0.12, (valsAsc[0] + valsAsc[1]) * 0.5);
-        const deduct = rowFloor * 0.65;
-        if (deduct > 0.002) {
-          for (const k of Object.keys(optScores)) {
-            optScores[k] = Number(Math.max(0, optScores[k] - deduct).toFixed(4));
-          }
-        }
+      if (tmplInners.length > 0 && (Math.max(...tmplInners) - Math.min(...tmplInners)) >= 0.20) {
+        dirtyQCount++;
       }
+      blockQsRaw.push({ qNo, diffScores, innerRaws });
+    }
 
+    const useInnerOnly = Boolean(opts.forceSelfMode) || meanPatchDiff < 8.0 || (blockQsRaw.length > 0 && (dirtyQCount / blockQsRaw.length) >= 0.15);
+
+    for (const { qNo, diffScores, innerRaws } of blockQsRaw) {
+      const valsAsc = Object.values(innerRaws).sort((a, b) => a - b);
+      let rowBase = 0;
+      if (valsAsc.length >= 3) rowBase = (valsAsc[0] + valsAsc[1]) * 0.5;
+      else if (valsAsc.length === 2) rowBase = valsAsc[0] * 0.85;
+
+      const optScores = {};
+      for (const label of Object.keys(innerRaws)) {
+        const innerRel = Math.min(1.0, Math.max(0.0, (innerRaws[label] - rowBase) * 1.20));
+        const combined = useInnerOnly
+          ? innerRel
+          : Math.min(1.0, 0.60 * (diffScores[label] || 0) + 0.40 * innerRel);
+        optScores[label] = Number(combined.toFixed(4));
+      }
       rawQuestions.push({ qNo, optScores });
     }
   }
@@ -2746,9 +3069,12 @@ function gradeBubbles(templateCanvas, alignedCanvas, blocks, answerKey, opts = {
   }
 
   for (const [qNo, keyItem] of [...keyMap.entries()].sort((a, b) => a[0] - b[0])) {
+    if (skipSet.has(qNo) || (keyItem.question_type && keyItem.question_type !== 'choice')) continue;
     if (!rawResults.has(qNo)) {
       rawResults.set(qNo, {
         question_no: qNo,
+        question_label: keyItem.question_label || String(qNo),
+        question_type: 'choice',
         standard_answer: String(keyItem.answer || '').toUpperCase(),
         max_score: Number(keyItem.score || 0),
         cv_choice: '',
@@ -2766,6 +3092,428 @@ function gradeBubbles(templateCanvas, alignedCanvas, blocks, answerKey, opts = {
   }
 
   return [...rawResults.keys()].sort((a, b) => a - b).map((q) => rawResults.get(q));
+}
+
+function computeIdCellBoxes(idBlock, imgW, imgH) {
+  const bx = idBlock.x * imgW;
+  const by = idBlock.y * imgH;
+  const bw = idBlock.w * imgW;
+  const bh = idBlock.h * imgH;
+  const pad = idBlock.cell_padding ?? 0.14;
+  const digitLabels = idBlock.zero_first === false ? '1234567890' : '0123456789';
+  const nDigits = Math.max(1, Number(idBlock.digits) || 4);
+  const res = [];
+  for (let dIdx = 0; dIdx < nDigits; dIdx++) {
+    const cells = [];
+    for (let vIdx = 0; vIdx < 10; vIdx++) {
+      let x1, y1, colW, rowH;
+      if (idBlock.direction === 'horizontal') {
+        colW = bw / 10;
+        rowH = bh / nDigits;
+        x1 = bx + vIdx * colW;
+        y1 = by + dIdx * rowH;
+      } else {
+        colW = bw / nDigits;
+        rowH = bh / 10;
+        x1 = bx + dIdx * colW;
+        y1 = by + vIdx * rowH;
+      }
+      const x2 = x1 + colW;
+      const y2 = y1 + rowH;
+      const padX = (x2 - x1) * pad;
+      const padY = (y2 - y1) * pad;
+      cells.push({
+        digit: digitLabels[vIdx],
+        box: [
+          Math.max(0, Math.round(x1 + padX)),
+          Math.max(0, Math.round(y1 + padY)),
+          Math.min(imgW, Math.max(Math.round(x1 + padX) + 2, Math.round(x2 - padX))),
+          Math.min(imgH, Math.max(Math.round(y1 + padY) + 2, Math.round(y2 - padY))),
+        ],
+      });
+    }
+    res.push({ dIdx, cells });
+  }
+  return res;
+}
+
+function gradeIdBlocks(templateCanvas, alignedCanvas, idBlocks, opts = {}) {
+  if (!idBlocks || !idBlocks.length) {
+    return { student_no: '', raw_digits: [], confidence: 0, needs_review: false, selected_boxes: [] };
+  }
+  const fillThreshold = opts.fillThreshold ?? 0.22;
+  const lowThreshold = opts.lowThreshold ?? 0.11;
+  const marginThreshold = opts.marginThreshold ?? 0.09;
+  const tw = templateCanvas.width;
+  const th = templateCanvas.height;
+  const tCtx = templateCanvas.getContext('2d', { willReadFrequently: true });
+  const aCtx = alignedCanvas.getContext('2d', { willReadFrequently: true });
+
+  const allDigits = [];
+  const confs = [];
+  let anyReview = false;
+  const selectedBoxes = [];
+
+  for (const ib of idBlocks) {
+    const bx1 = Math.max(0, Math.round(ib.x * tw) - 10);
+    const by1 = Math.max(0, Math.round(ib.y * th) - 10);
+    const bx2 = Math.min(tw, Math.round((ib.x + ib.w) * tw) + 10);
+    const by2 = Math.min(th, Math.round((ib.y + ib.h) * th) + 10);
+    const pw = bx2 - bx1;
+    const ph = by2 - by1;
+    if (pw <= 0 || ph <= 0) continue;
+
+    const nDigits = Math.max(1, Number(ib.digits) || 4);
+    const cellW = ib.direction === 'horizontal' ? (ib.w * tw) / 10 : (ib.w * tw) / nDigits;
+    const cellH = ib.direction === 'horizontal' ? (ib.h * th) / nDigits : (ib.h * th) / 10;
+    const cellMax = Math.max(12, Math.round(Math.max(cellW, cellH)));
+
+    const tmplPatch = tCtx.getImageData(bx1, by1, pw, ph).data;
+    const studPatch = aCtx.getImageData(bx1, by1, pw, ph).data;
+    const shift = opts.adaptiveOmr !== false ? estimateBlockMicroShift(tmplPatch, studPatch, pw, ph) : { dx: 0, dy: 0 };
+    const tmplNorm = normalizeRedChannelPatch(tmplPatch, pw, ph, cellMax);
+    const studNorm = normalizeRedChannelPatch(studPatch, pw, ph, cellMax);
+    const inkDiff = new Float32Array(pw * ph);
+    let absDiffSum = 0;
+    for (let y = 0; y < ph; y++) {
+      const sy = Math.max(0, Math.min(ph - 1, y + shift.dy));
+      for (let x = 0; x < pw; x++) {
+        const sx = Math.max(0, Math.min(pw - 1, x + shift.dx));
+        const d = tmplNorm[y * pw + x] - studNorm[sy * pw + sx];
+        inkDiff[y * pw + x] = d > 0 ? d : 0;
+        absDiffSum += d >= 0 ? d : -d;
+      }
+    }
+    const meanPatchDiff = (pw * ph) > 0 ? absDiffSum / (pw * ph) : 255;
+
+    const digitRawData = [];
+    let dirtyDigits = 0;
+    for (const { cells } of computeIdCellBoxes(ib, tw, th)) {
+      const entries = [];
+      const tmplInners = [];
+      for (const { digit, box: [x1, y1, x2, y2] } of cells) {
+        const lx1 = Math.max(0, x1 - bx1);
+        const ly1 = Math.max(0, y1 - by1);
+        const lx2 = Math.min(pw, x2 - bx1);
+        const ly2 = Math.min(ph, y2 - by1);
+        const cw = lx2 - lx1;
+        const ch = ly2 - ly1;
+        if (cw <= 0 || ch <= 0) {
+          entries.push({ digit, diffVal: 0, innerVal: 0, box: [x1, y1, x2, y2] });
+          tmplInners.push(0);
+          continue;
+        }
+        let darkCount = 0;
+        let sum = 0;
+        const total = cw * ch;
+        for (let yy = ly1; yy < ly2; yy++) {
+          const row = yy * pw;
+          for (let xx = lx1; xx < lx2; xx++) {
+            const v = inkDiff[row + xx];
+            if (v > 28) darkCount++;
+            sum += v;
+          }
+        }
+        const darkRatio = darkCount / Math.max(1, total);
+        const meanNorm = (sum / Math.max(1, total)) / 145;
+        const diffVal = Math.min(1, 0.55 * darkRatio + 0.45 * Math.min(1, meanNorm));
+        const innerVal = computeInnerMaskScore(studNorm, pw, lx1, ly1, lx2, ly2);
+        tmplInners.push(computeInnerMaskScore(tmplNorm, pw, lx1, ly1, lx2, ly2));
+        entries.push({ digit, diffVal, innerVal, box: [x1, y1, x2, y2] });
+      }
+      if (tmplInners.length > 0 && (Math.max(...tmplInners) - Math.min(...tmplInners)) >= 0.20) {
+        dirtyDigits++;
+      }
+      digitRawData.push(entries);
+    }
+
+    const useInnerOnly = Boolean(opts.forceSelfMode) || meanPatchDiff < 8.0 || (digitRawData.length > 0 && (dirtyDigits / digitRawData.length) >= 0.25);
+
+    for (const entries of digitRawData) {
+      const innerAsc = entries.map((e) => e.innerVal).sort((a, b) => a - b);
+      const colBase = innerAsc.length > 0 ? innerAsc[Math.min(3, innerAsc.length - 1)] : 0;
+      const scored = entries.map((e) => {
+        const innerRel = Math.min(1.0, Math.max(0.0, (e.innerVal - colBase) * 1.20));
+        const val = useInnerOnly ? innerRel : Math.min(1.0, 0.55 * e.diffVal + 0.45 * innerRel);
+        return { digit: e.digit, val, box: e.box };
+      });
+      scored.sort((a, b) => b.val - a.val);
+      const best = scored[0];
+      const second = scored[1]?.val || 0;
+      if (!best || best.val < lowThreshold) {
+        allDigits.push('?');
+        confs.push(0.15);
+        anyReview = true;
+      } else if (best.val < fillThreshold || (best.val - second) < marginThreshold * 0.65) {
+        allDigits.push(best.digit);
+        confs.push(Number(Math.max(0.25, Math.min(0.7, best.val)).toFixed(3)));
+        anyReview = true;
+        selectedBoxes.push({ digit: best.digit, box: best.box, uncertain: true });
+      } else {
+        allDigits.push(best.digit);
+        confs.push(Number(Math.min(0.99, 0.62 + (best.val - Math.max(second, lowThreshold)) * 1.1).toFixed(3)));
+        selectedBoxes.push({ digit: best.digit, box: best.box, uncertain: false });
+      }
+    }
+  }
+  const student_no = allDigits.join('');
+  const confidence = confs.length ? Number((confs.reduce((s, v) => s + v, 0) / confs.length).toFixed(3)) : 0;
+  return {
+    student_no,
+    raw_digits: allDigits,
+    confidence,
+    needs_review: anyReview || student_no.includes('?') || !student_no,
+    selected_boxes: selectedBoxes,
+  };
+}
+
+function matchStudentByOmrId(omrNo, roster, assignedIds = new Set()) {
+  if (!roster || !roster.length) return { student_id: null, confidence: 0, candidates: [], needs_review: true };
+  const raw = String(omrNo || '').trim();
+  const clean = raw.replace(/\?/g, '').trim();
+  if (!clean) return { student_id: null, confidence: 0, candidates: [], needs_review: true };
+  const hasUncertain = raw.includes('?');
+  const exactHits = [];
+  const suffixHits = [];
+  const partial = [];
+  for (const stu of roster) {
+    const sNo = String(stu.student_no || '').trim();
+    if (!sNo) continue;
+    if (!hasUncertain) {
+      if (sNo === clean || (/^\d+$/.test(sNo) && /^\d+$/.test(clean) && Number(sNo) === Number(clean))) {
+        exactHits.push(stu);
+        continue;
+      }
+      if (clean.length >= 3 && (sNo.endsWith(clean) || clean.endsWith(sNo))) {
+        suffixHits.push(stu);
+        continue;
+      }
+    }
+    const r = lcsRatio(clean, sNo);
+    if (r >= 0.45) partial.push({ conf: Number((r * 0.85).toFixed(3)), stu });
+  }
+  if (exactHits.length === 1) {
+    const stu = exactHits[0];
+    const conf = assignedIds.has(stu.id) ? 0.92 : 0.99;
+    return {
+      student_id: stu.id,
+      confidence: conf,
+      candidates: [{ student_id: stu.id, student_no: stu.student_no || '', name: stu.name, confidence: conf }],
+      needs_review: assignedIds.has(stu.id),
+    };
+  }
+  if (suffixHits.length === 1 && exactHits.length === 0) {
+    const stu = suffixHits[0];
+    const conf = assignedIds.has(stu.id) ? 0.88 : 0.95;
+    return {
+      student_id: stu.id,
+      confidence: conf,
+      candidates: [{ student_id: stu.id, student_no: stu.student_no || '', name: stu.name, confidence: conf }],
+      needs_review: assignedIds.has(stu.id),
+    };
+  }
+  if (exactHits.length > 0 || suffixHits.length > 0) {
+    const pool = exactHits.length ? exactHits : suffixHits;
+    return {
+      student_id: pool[0].id,
+      confidence: 0.72,
+      candidates: pool.slice(0, 5).map((s) => ({ student_id: s.id, student_no: s.student_no || '', name: s.name, confidence: 0.72 })),
+      needs_review: true,
+    };
+  }
+  partial.sort((a, b) => b.conf - a.conf);
+  return {
+    student_id: null,
+    confidence: partial[0]?.conf || 0,
+    candidates: partial.slice(0, 3).map((p) => ({ student_id: p.stu.id, student_no: p.stu.student_no || '', name: p.stu.name, confidence: p.conf })),
+    needs_review: true,
+  };
+}
+
+function cropSubjectiveCompositeCanvas(alignedCanvas, regions) {
+  if (!regions || !regions.length) return null;
+  const w = alignedCanvas.width;
+  const h = alignedCanvas.height;
+  const targetW = 1000;
+  const panels = [];
+  let totalH = 0;
+
+  for (const reg of regions) {
+    const x1 = Math.max(0, Math.round(reg.x * w) - 16);
+    const y1 = Math.max(0, Math.round(reg.y * h) - 16);
+    const x2 = Math.min(w, Math.round((reg.x + reg.w) * w) + 16);
+    const y2 = Math.min(h, Math.round((reg.y + reg.h) * h) + 16);
+    const cw = x2 - x1;
+    const ch = y2 - y1;
+    if (cw < 8 || ch < 8) continue;
+    const scaledH = Math.max(1, Math.round((ch * targetW) / cw));
+    panels.push({ reg, x1, y1, cw, ch, scaledH });
+    totalH += 44 + scaledH + 12;
+  }
+  if (!panels.length) return null;
+
+  const out = document.createElement('canvas');
+  out.width = targetW;
+  out.height = Math.max(1, totalH - 12);
+  const ctx = out.getContext('2d');
+  ctx.fillStyle = '#f1f5f9';
+  ctx.fillRect(0, 0, out.width, out.height);
+
+  let cy = 0;
+  for (const p of panels) {
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(0, cy, targetW, 44);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 20px "PingFang SC", "Microsoft YaHei", sans-serif';
+    const lbl = p.reg.question_label || String(p.reg.question_no);
+    const qt = p.reg.question_type === 'blank' ? '填空题' : '简答/读图题';
+    ctx.fillText(`[第 ${lbl} 题 (question_no=${p.reg.question_no}) · ${qt} · 满分 ${p.reg.max_score} 分]`, 16, cy + 29);
+    cy += 44;
+    ctx.drawImage(alignedCanvas, p.x1, p.y1, p.cw, p.ch, 0, cy, targetW, p.scaledH);
+    cy += p.scaledH + 12;
+  }
+  return out;
+}
+
+function detectLayoutOfflineCanvas(canvas) {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (typeof cv !== 'undefined' && cv && cvReady) {
+    try {
+      const src = cv.imread(canvas);
+      const gray = new cv.Mat();
+      const blur = new cv.Mat();
+      const bw = new cv.Mat();
+      const contours = new cv.MatVector();
+      const hierarchy = new cv.Mat();
+      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+      cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
+      cv.adaptiveThreshold(blur, bw, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, 25, 10);
+      cv.findContours(bw, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+
+      const minDim = Math.max(8, Math.round(Math.min(w, h) * 0.011));
+      const maxDim = Math.max(24, Math.round(Math.min(w, h) * 0.05));
+      const bubbles = [];
+      for (let i = 0; i < contours.size(); i++) {
+        const cnt = contours.get(i);
+        const r = cv.boundingRect(cnt);
+        if (r.width >= minDim && r.width <= maxDim && r.height >= minDim && r.height <= maxDim) {
+          const aspect = r.width / Math.max(1, r.height);
+          const fillRatio = cv.contourArea(cnt) / Math.max(1, r.width * r.height);
+          if (aspect >= 0.6 && aspect <= 1.75 && fillRatio >= 0.32) {
+            bubbles.push({ cx: r.x + r.width * 0.5, cy: r.y + r.height * 0.5, w: r.width, h: r.height });
+          }
+        }
+        cnt.delete();
+      }
+      src.delete(); gray.delete(); blur.delete(); bw.delete(); contours.delete(); hierarchy.delete();
+
+      if (bubbles.length >= 8) {
+        const hs = [...bubbles.map((b) => b.h)].sort((a, b) => a - b);
+        const ws = [...bubbles.map((b) => b.w)].sort((a, b) => a - b);
+        const medH = hs[Math.floor(hs.length / 2)];
+        const medW = ws[Math.floor(ws.length / 2)];
+        bubbles.sort((a, b) => a.cy - b.cy);
+        const rowsRaw = [];
+        for (const b of bubbles) {
+          if (!rowsRaw.length || Math.abs(b.cy - rowsRaw[rowsRaw.length - 1][0].cy) > medH * 0.75) rowsRaw.push([b]);
+          else rowsRaw[rowsRaw.length - 1].push(b);
+        }
+        const rowGroups = [];
+        for (const row of rowsRaw) {
+          row.sort((a, b) => a.cx - b.cx);
+          const dedup = [];
+          for (const b of row) {
+            if (!dedup.length || Math.abs(b.cx - dedup[dedup.length - 1].cx) > medW * 0.55) dedup.push(b);
+          }
+          if (dedup.length < 3) continue;
+          let sub = [dedup[0]];
+          for (let k = 1; k < dedup.length; k++) {
+            const b = dedup[k];
+            if (b.cx - sub[sub.length - 1].cx > medW * 2.8) {
+              if (sub.length >= 3 && sub.length <= 8) {
+                const avgY = sub.reduce((s, p) => s + p.cy, 0) / sub.length;
+                rowGroups.push({ x1: sub[0].cx, x2: sub[sub.length - 1].cx, y: avgY, cnt: sub.length });
+              }
+              sub = [b];
+            } else {
+              sub.push(b);
+            }
+          }
+          if (sub.length >= 3 && sub.length <= 8) {
+            const avgY = sub.reduce((s, p) => s + p.cy, 0) / sub.length;
+            rowGroups.push({ x1: sub[0].cx, x2: sub[sub.length - 1].cx, y: avgY, cnt: sub.length });
+          }
+        }
+        rowGroups.sort((a, b) => a.x1 - b.x1 || a.y - b.y);
+        const used = new Array(rowGroups.length).fill(false);
+        const blocksOut = [];
+        let startQ = 1;
+        for (let i = 0; i < rowGroups.length; i++) {
+          if (used[i]) continue;
+          const g = rowGroups[i];
+          const cluster = [g];
+          used[i] = true;
+          for (let j = i + 1; j < rowGroups.length; j++) {
+            if (used[j]) continue;
+            const c = rowGroups[j];
+            if (c.cnt === g.cnt && Math.abs(c.x1 - g.x1) <= medW * 1.4 && Math.abs(c.x2 - g.x2) <= medW * 1.6 && Math.abs(c.y - cluster[cluster.length - 1].y) <= medH * 3.5) {
+              cluster.push(c);
+              used[j] = true;
+            }
+          }
+          if (cluster.length >= 2) {
+            cluster.sort((a, b) => a.y - b.y);
+            const x1 = Math.max(0, (Math.min(...cluster.map((c) => c.x1)) - medW * 0.72) / w);
+            const x2 = Math.min(1, (Math.max(...cluster.map((c) => c.x2)) + medW * 0.72) / w);
+            const y1 = Math.max(0, (cluster[0].y - medH * 0.75) / h);
+            const y2 = Math.min(1, (cluster[cluster.length - 1].y + medH * 0.75) / h);
+            const qCnt = cluster.length;
+            blocksOut.push({
+              id: `auto_b_${blocksOut.length + 1}`,
+              x: Number(x1.toFixed(4)),
+              y: Number(y1.toFixed(4)),
+              w: Number(Math.max(0.02, x2 - x1).toFixed(4)),
+              h: Number(Math.max(0.02, y2 - y1).toFixed(4)),
+              start_q: startQ,
+              question_count: qCnt,
+              option_count: Math.min(8, Math.max(2, g.cnt)),
+              direction: 'horizontal',
+              cell_padding: 0.14,
+            });
+            startQ += qCnt;
+          }
+        }
+        const answerKey = Array.from({ length: startQ - 1 }, (_, idx) => ({
+          question_no: idx + 1, question_label: String(idx + 1), question_type: 'choice', answer: 'A', score: 2, rubric: '',
+        }));
+        if (blocksOut.length > 0) {
+          return {
+            method: 'offline_cv',
+            title_guess: '',
+            subject_guess: '',
+            blocks: blocksOut,
+            id_blocks: [],
+            name_regions: [{ id: 'name_1', label: '姓名/班级区', x: 0.08, y: 0.02, w: 0.6, h: 0.08 }],
+            subjective_regions: [],
+            answer_key: answerKey,
+            message: `离线轮廓检测已定位 ${blocksOut.length} 个涂卡区块（共 ${startQ - 1} 题），请检查微调后保存`,
+          };
+        }
+      }
+    } catch (_) { /* ignore OpenCV detection errors */ }
+  }
+  return {
+    method: 'offline_fallback',
+    title_guess: '',
+    subject_guess: '',
+    blocks: [],
+    id_blocks: [],
+    name_regions: [{ id: 'name_1', label: '姓名/班级区', x: 0.08, y: 0.02, w: 0.6, h: 0.08 }],
+    subjective_regions: [],
+    answer_key: [],
+    message: '未配置视觉 AI Key，且离线轮廓未发现明显题块，已预设姓名区，请手动框选题目区域（或配置 AI Key 一键自动识别）',
+  };
 }
 
 function enhanceHandwritingCanvas(srcCanvas) {
@@ -2916,12 +3664,14 @@ function cropLabeledBlockCanvas(alignedCanvas, block, targetQSet = null) {
   return c;
 }
 
-function renderAnnotatedSheetCanvas(alignedCanvas, blocks, answers, studentLabel, score, maxScore, correctCount, totalQuestions) {
+function renderAnnotatedSheetCanvas(alignedCanvas, blocks, answers, studentLabel, score, maxScore, correctCount, totalQuestions, extraOpts = {}) {
   const canvas = cloneCanvas(alignedCanvas);
   const w = canvas.width;
   const h = canvas.height;
   const ctx = canvas.getContext('2d');
   const ansMap = new Map(answers.map((a) => [a.question_no, a]));
+  const fontFam = '"PingFang SC", "Microsoft YaHei", sans-serif';
+  const sc = Math.max(0.75, Math.min(1.5, w / 1400));
 
   for (const block of blocks || []) {
     for (const { qNo, opts } of computeCellBoxes(block, w, h)) {
@@ -2978,8 +3728,73 @@ function renderAnnotatedSheetCanvas(alignedCanvas, blocks, answers, studentLabel
     }
   }
 
+  // Highlight shaded student ID bubbles & header tag
+  const idBlocks = extraOpts.idBlocks || [];
+  const idRes = extraOpts.idReadResult || null;
+  if (idRes && Array.isArray(idRes.selected_boxes)) {
+    for (const sb of idRes.selected_boxes) {
+      const [ix1, iy1, ix2, iy2] = sb.box;
+      ctx.strokeStyle = sb.uncertain ? '#f59e0b' : '#0284c7';
+      ctx.lineWidth = Math.max(2, Math.round(w / 650));
+      ctx.strokeRect(ix1 - 2, iy1 - 2, ix2 - ix1 + 4, iy2 - iy1 + 4);
+    }
+  }
+  if (idBlocks.length > 0 && idRes && idRes.student_no) {
+    const ib = idBlocks[0];
+    const ix1 = Math.max(8, Math.round(ib.x * w));
+    const iy1 = Math.max(8, Math.round(ib.y * h) - Math.round(28 * sc));
+    const txt = `涂卡考号: ${idRes.student_no}`;
+    ctx.font = `700 ${Math.round(14 * sc)}px ${fontFam}`;
+    const tw = ctx.measureText(txt).width + 14;
+    ctx.fillStyle = 'rgba(255,255,255,0.94)';
+    ctx.fillRect(ix1, iy1, tw, Math.round(24 * sc));
+    ctx.strokeStyle = '#0284c7';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(ix1, iy1, tw, Math.round(24 * sc));
+    ctx.fillStyle = '#0369a1';
+    ctx.fillText(txt, ix1 + 7, iy1 + Math.round(17 * sc));
+  }
+
+  // Highlight subjective regions with score badges
+  for (const reg of extraOpts.subjectiveRegions || []) {
+    const item = ansMap.get(reg.question_no);
+    const sx1 = Math.max(4, Math.round(reg.x * w));
+    const sy1 = Math.max(4, Math.round(reg.y * h));
+    const sw = Math.max(10, Math.round(reg.w * w));
+    const sh = Math.max(10, Math.round(reg.h * h));
+    const lbl = reg.question_label || String(reg.question_no);
+    let color = '#64748b';
+    let badge = `Q${lbl} 待判`;
+    if (item) {
+      if (item.needs_review) {
+        color = '#d97706';
+        badge = `Q${lbl} ? ${item.earned_score}/${item.max_score}分`;
+      } else if (item.is_correct) {
+        color = '#16a34a';
+        badge = `Q${lbl} ✓ ${item.earned_score}/${item.max_score}分`;
+      } else if (item.earned_score > 0) {
+        color = '#d97706';
+        badge = `Q${lbl} 半对 ${item.earned_score}/${item.max_score}分`;
+      } else {
+        color = '#dc2626';
+        badge = `Q${lbl} ✗ 0/${item.max_score}分`;
+      }
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(2, Math.round(2 * sc));
+    ctx.strokeRect(sx1, sy1, sw, sh);
+    ctx.font = `700 ${Math.round(15 * sc)}px ${fontFam}`;
+    const bw = ctx.measureText(badge).width + 14;
+    const bh = Math.round(24 * sc);
+    const byTop = sy1 > bh + 8 ? sy1 - bh - 3 : sy1 + 4;
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.fillRect(sx1, byTop, bw, bh);
+    ctx.strokeRect(sx1, byTop, bw, bh);
+    ctx.fillStyle = color;
+    ctx.fillText(badge, sx1 + 7, byTop + Math.round(17 * sc));
+  }
+
   // Top-right Chinese score stamp card
-  const sc = Math.max(0.75, Math.min(1.5, w / 1400));
   const cardW = Math.round(285 * sc);
   const cardH = Math.round(114 * sc);
   const margin = Math.round(20 * sc);
@@ -3005,7 +3820,6 @@ function renderAnnotatedSheetCanvas(alignedCanvas, blocks, answers, studentLabel
   ctx.fill();
   ctx.stroke();
 
-  const fontFam = '"PingFang SC", "Microsoft YaHei", sans-serif';
   ctx.fillStyle = '#0f172a';
   ctx.font = `700 ${Math.round(19 * sc)}px ${fontFam}`;
   ctx.fillText(studentLabel || '未匹配学生', rx + Math.round(14 * sc), ry + Math.round(29 * sc));
@@ -3016,7 +3830,7 @@ function renderAnnotatedSheetCanvas(alignedCanvas, blocks, answers, studentLabel
 
   ctx.fillStyle = '#475569';
   ctx.font = `500 ${Math.round(15 * sc)}px ${fontFam}`;
-  ctx.fillText(`正确 ${correctCount}/${totalQuestions} 题`, rx + Math.round(14 * sc), ry + Math.round(97 * sc));
+  ctx.fillText(`满分/正确 ${correctCount}/${totalQuestions} 题`, rx + Math.round(14 * sc), ry + Math.round(97 * sc));
   ctx.restore();
 
   return canvas;
@@ -3770,6 +4584,7 @@ async function aiRecognizeStudent(nameCropCanvas, roster, assignedIds, settings)
 
 async function aiVerifyQuestions(alignedCanvas, blocks, targetQSet, settings) {
   if (!targetQSet || targetQSet.size === 0) return {};
+  const cleanCanvas = suppressRedForAiCanvas(alignedCanvas);
   const crops = [];
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
@@ -3778,7 +4593,7 @@ async function aiVerifyQuestions(alignedCanvas, blocks, targetQSet, settings) {
       if (targetQSet.has(q)) overlap.push(q);
     }
     if (overlap.length === 0) continue;
-    const crop = cropLabeledBlockCanvas(alignedCanvas, block, new Set(overlap));
+    const crop = cropLabeledBlockCanvas(cleanCanvas, block, new Set(overlap));
     if (!crop) continue;
     const headerH = 34;
     const wrapped = document.createElement('canvas');
@@ -3821,7 +4636,8 @@ async function aiVerifyQuestions(alignedCanvas, blocks, targetQSet, settings) {
   const prompt =
     '请仔细观察图片中的答题卡涂抹区域（橙色圆点标记的是重点核对题号）。\n' +
     `本次需要识别的题号为：[${qListStr}]。\n` +
-    '请判断每一题学生真实涂黑/涂抹的选项：\n' +
+    '请判断每一题**学生用铅笔/黑笔/蓝笔真实涂黑**的选项：\n' +
+    '- 务必忽略所有红笔批改痕迹（红勾、红叉、老师红笔圈涂或划改印记），只看学生原本的灰黑/蓝色实心填涂；\n' +
     '- 若清晰涂抹了单个选项，填对应大写字母如 "A"、"B"、"C"、"D"；\n' +
     '- 若为多选题且明显涂抹多个选项，按字母顺序拼接如 "AC"；若单选题涂了两个以上，填 "MULTI"；\n' +
     '- 若完全未涂抹（或擦除干净），填空字符串 ""。\n\n' +
@@ -4251,6 +5067,340 @@ async function aiRefineHomeworkBoxes(studentCanvas, answers, settings) {
   return refined;
 }
 
+function syncSubjectiveRegionsWithKey(subjRegions, answerKey) {
+  const keyMap = new Map((answerKey || []).map((k) => [Number(k.question_no), k]));
+  return (subjRegions || []).map((r) => {
+    const k = keyMap.get(Number(r.question_no));
+    if (!k) return r;
+    return {
+      ...r,
+      question_label: k.question_label || r.question_label || String(r.question_no),
+      question_type: k.question_type === 'blank' ? 'blank' : 'subjective',
+      max_score: Number(k.score ?? r.max_score),
+      answer: k.answer || r.answer || '',
+      rubric: k.rubric || r.rubric || '',
+    };
+  });
+}
+
+async function aiGradeSubjectiveRegions(alignedCanvas, subjRegions, settings, subject = '') {
+  if (!subjRegions || !subjRegions.length) return [];
+  const ordered = [...subjRegions].sort((a, b) => a.question_no - b.question_no);
+  const resultsByQ = new Map();
+  const subjHint = subject ? `学科：${subject}。` : '';
+
+  for (let start = 0; start < ordered.length; start += 6) {
+    const chunk = ordered.slice(start, start + 6);
+    const composite = cropSubjectiveCompositeCanvas(alignedCanvas, chunk);
+    if (!composite) continue;
+
+    const itemLines = chunk.map((r) => {
+      const lbl = r.question_label || String(r.question_no);
+      const qt = r.question_type === 'blank' ? '填空题' : '简答/材料/读图题';
+      const ansTxt = (r.answer || '').trim() || '(未预设固定文本，请结合题干或图上作答要点酌情给分)';
+      const rubTxt = (r.rubric || '').trim() ? ` | 采分点: ${r.rubric.trim()}` : '';
+      return `- question_no=${r.question_no} (显示题号:${lbl}, 题型:${qt}, 满分:${r.max_score}分): 参考答案=${ansTxt}${rubTxt}`;
+    });
+
+    const prompt =
+      `你是一位严谨负责的阅卷老师助手。${subjHint}下方拼图中按标题栏分隔展示了同一份试卷的各个非选择题作答区（含文字填空、材料简答或地图线路标注）。\n\n` +
+      '待批阅题目与标准答案：\n' +
+      itemLines.join('\n') +
+      '\n\n评分要求：\n' +
+      '1. 仔细辨认对应题号横线/方框内的手写文字或图中手绘标注（如有地图/示意图路线或标记，也需按参考要点评估）；\n' +
+      '2. 对照参考答案与采分点，在 0 到满分之间给出合理得分（earned_score，可给半分或部分分）；\n' +
+      '3. 若手写字迹极度模糊、完全看不清或无法确定是否正确，请设 needs_review 为 true 且 confidence 低于 0.72；\n' +
+      '4. student_answer 简洁概括学生手写内容或作图情况（未作答填 ""），comment 简洁说明得分/扣分原因。\n\n' +
+      '请严格返回 JSON 对象：\n' +
+      '{"results": [{"question_no": 17, "student_answer": "...", "earned_score": 4, "confidence": 0.88, "needs_review": false, "comment": "要点完整"}]}';
+
+    const { parsed } = await callVisionModelJson(composite, prompt, settings, 65000);
+    const rawList = Array.isArray(parsed.results) ? parsed.results : [];
+    const aiByQ = new Map();
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const qNo = Number(item.question_no);
+      if (Number.isFinite(qNo)) aiByQ.set(qNo, item);
+    }
+
+    for (const reg of chunk) {
+      const aiItem = aiByQ.get(reg.question_no);
+      const lbl = reg.question_label || String(reg.question_no);
+      const bbox = [Number(reg.x.toFixed(4)), Number(reg.y.toFixed(4)), Number(reg.w.toFixed(4)), Number(reg.h.toFixed(4))];
+      if (!aiItem) {
+        resultsByQ.set(reg.question_no, {
+          question_no: reg.question_no,
+          question_label: lbl,
+          question_type: reg.question_type || 'subjective',
+          standard_answer: reg.answer || '',
+          max_score: Number(reg.max_score || 0),
+          cv_choice: '',
+          ai_choice: '',
+          selected: '',
+          is_correct: false,
+          earned_score: 0,
+          confidence: 0,
+          status: 'blank',
+          needs_review: true,
+          verified_by: 'ai_subjective',
+          ai_comment: 'AI 未返回该主观题评分，请人工确认',
+          bbox,
+          option_scores: {},
+        });
+        continue;
+      }
+
+      const sel = String(aiItem.student_answer || '').trim();
+      const maxSc = Number(reg.max_score || 0);
+      const earned = Number(Math.max(0, Math.min(maxSc, Number(aiItem.earned_score ?? 0) || 0)).toFixed(2));
+      const conf = Number(Math.max(0, Math.min(1, Number(aiItem.confidence ?? 0.85))).toFixed(3));
+      const isCorrect = maxSc > 0 && earned >= maxSc;
+      let needsRev = Boolean(aiItem.needs_review) || conf < 0.72;
+      let status = 'ok';
+      if (!sel && earned <= 0) {
+        status = 'blank';
+        needsRev = true;
+      } else if (!isCorrect && earned > 0) {
+        status = 'partial';
+      }
+
+      resultsByQ.set(reg.question_no, {
+        question_no: reg.question_no,
+        question_label: lbl,
+        question_type: reg.question_type || 'subjective',
+        standard_answer: reg.answer || '',
+        max_score: maxSc,
+        cv_choice: '',
+        ai_choice: sel,
+        selected: sel,
+        is_correct: isCorrect,
+        earned_score: earned,
+        confidence: conf,
+        status,
+        needs_review: needsRev,
+        verified_by: 'ai_subjective',
+        ai_comment: String(aiItem.comment || '').trim(),
+        bbox,
+        option_scores: {},
+      });
+    }
+  }
+  return ordered.map((r) => resultsByQ.get(r.question_no)).filter(Boolean);
+}
+
+async function aiDetectSheetLayout(imgCanvas, settings) {
+  const imgW = imgCanvas.width || 0;
+  const imgH = imgCanvas.height || 0;
+  const useXyxy = usesXyxyBoxFormat(settings);
+  const boxOrder = useXyxy ? 'xyxy' : 'yxyx';
+  const coordDesc = useXyxy
+    ? 'bbox_2d: [xmin, ymin, xmax, ymax]（四个 0~1000 整数，左、上、右、下）'
+    : 'box_2d: [ymin, xmin, ymax, xmax]（四个 0~1000 整数，上、左、下、右）';
+  const exB = useXyxy ? '"bbox_2d": [365, 200, 480, 620]' : '"box_2d": [200, 365, 620, 480]';
+  const exN = useXyxy ? '"bbox_2d": [60, 20, 620, 95]' : '"box_2d": [20, 60, 95, 620]';
+  const exI = useXyxy ? '"bbox_2d": [740, 160, 910, 430]' : '"box_2d": [160, 740, 430, 910]';
+  const exS = useXyxy ? '"bbox_2d": [70, 680, 920, 820]' : '"box_2d": [680, 70, 820, 920]';
+
+  const prompt =
+    '你是一个高精度试卷答题卡版面结构解析器。请仔细观察这张答题卡/试卷图片（可能是空白卷，也可能是已作答样卷），' +
+    `识别出所有区域并输出坐标 ${coordDesc}：\n` +
+    '1. name_regions：顶部的姓名/班级/学号手写信息区域；\n' +
+    '2. blocks：客观题涂卡区块。注意！如果同一大题分成多列（例如左列 1-12 题、中列 13-16 题），**必须拆成多个独立 block**；每个 block 必须**严格从该栏第一题（例如第1题、第13题）的气泡上边缘开始**，一直框到该栏最后一题气泡下边缘，绝对不能漏掉第1题导致全列错位！同时只紧贴选项气泡 A~D（或 A~E）的矩阵外缘，**不要把左侧印刷题号包进去**；准确填 start_q、question_count、option_count、direction（每行一题填 horizontal，每列一题填 vertical）；\n' +
+    '3. id_blocks：右侧或顶部由 0~9 数字圆圈/方框组成的「考号/学号涂卡矩阵」（如有）。框只紧贴 0~9 气泡矩阵本身，**不要把上方空白填数小格子包进去**！填 digits（位数，如4或8）、direction（通常竖列每位0-9从上到下填 vertical）、zero_first（0在最上/左填 true）；\n' +
+    '4. subjective_regions：机读卡下方的非选择题/填空/简答/读图答题区域（如有），框住该题的作答横线或作图留白区（含小题题号，如 17(1)、17(2)），分配递增整数 question_no（接在客观题后面），填 question_label、question_type（blank 或 subjective）和图中标出的分值 max_score。\n\n' +
+    '请严格返回 JSON 对象（无多余说明）：\n' +
+    '{\n' +
+    '  "title_guess": "试卷标题（如无写空）",\n' +
+    '  "subject_guess": "学科（如历史/数学，未知留空）",\n' +
+    `  "name_regions": [{"label": "班级/姓名区", ${exN}}],\n` +
+    `  "blocks": [{"start_q": 1, "question_count": 12, "option_count": 4, "direction": "horizontal", "score_per_q": 3, ${exB}}],\n` +
+    `  "id_blocks": [{"label": "考号涂卡区", "digits": 4, "direction": "vertical", "zero_first": true, ${exI}}],\n` +
+    `  "subjective_regions": [{"question_no": 17, "question_label": "17(1)", "question_type": "subjective", "max_score": 14, ${exS}}]\n` +
+    '}';
+
+  const { parsed } = await callVisionModelJson(imgCanvas, prompt, settings, 65000);
+  const clamp = (box) => [
+    Number(Math.max(0, Math.min(0.97, box[0])).toFixed(4)),
+    Number(Math.max(0, Math.min(0.97, box[1])).toFixed(4)),
+    Number(Math.max(0.015, Math.min(1 - box[0], box[2])).toFixed(4)),
+    Number(Math.max(0.012, Math.min(1 - box[1], box[3])).toFixed(4)),
+  ];
+
+  const name_regions = [];
+  (Array.isArray(parsed.name_regions) ? parsed.name_regions : []).forEach((n, idx) => {
+    if (!n || typeof n !== 'object') return;
+    const rawBox = extractHomeworkItemBbox(n, boxOrder, imgW, imgH);
+    if (rawBox.length !== 4) return;
+    const [x, y, w, h] = clamp(rawBox);
+    name_regions.push({ id: `auto_name_${idx + 1}`, label: String(n.label || `信息区${idx + 1}`), x, y, w, h });
+  });
+
+  const blocks = [];
+  const scoreByQ = new Map();
+  (Array.isArray(parsed.blocks) ? parsed.blocks : []).forEach((b, idx) => {
+    if (!b || typeof b !== 'object') return;
+    const rawBox = extractHomeworkItemBbox(b, boxOrder, imgW, imgH);
+    if (rawBox.length !== 4) return;
+    let [x, y, w, h] = clamp(rawBox);
+    const start_q = Math.max(1, Number(b.start_q) || 1);
+    const question_count = Math.max(1, Math.min(100, Number(b.question_count) || 5));
+    const option_count = Math.max(2, Math.min(8, Number(b.option_count) || 4));
+    const direction = String(b.direction || '').toLowerCase() === 'vertical' ? 'vertical' : 'horizontal';
+    const spq = Math.max(0, Number(b.score_per_q) || 2);
+    const rows = direction === 'horizontal' ? question_count : option_count;
+    const cols = direction === 'horizontal' ? option_count : question_count;
+    [x, y, w, h] = refineBlockBoundsToBubbles(imgCanvas, x, y, w, h, rows, cols);
+    blocks.push({ id: `auto_b_${idx + 1}`, x, y, w, h, start_q, question_count, option_count, direction, cell_padding: 0.14 });
+    for (let q = start_q; q < start_q + question_count; q++) scoreByQ.set(q, spq);
+  });
+
+  const id_blocks = [];
+  (Array.isArray(parsed.id_blocks) ? parsed.id_blocks : []).forEach((ib, idx) => {
+    if (!ib || typeof ib !== 'object') return;
+    const rawBox = extractHomeworkItemBbox(ib, boxOrder, imgW, imgH);
+    if (rawBox.length !== 4) return;
+    let [x, y, w, h] = clamp(rawBox);
+    const digits = Math.max(1, Math.min(16, Number(ib.digits) || 4));
+    const direction = String(ib.direction || '').toLowerCase() === 'horizontal' ? 'horizontal' : 'vertical';
+    const idRows = direction === 'vertical' ? 10 : digits;
+    const idCols = direction === 'vertical' ? digits : 10;
+    [x, y, w, h] = refineBlockBoundsToBubbles(imgCanvas, x, y, w, h, idRows, idCols);
+    id_blocks.push({
+      id: `auto_id_${idx + 1}`,
+      label: String(ib.label || '考号涂卡区'),
+      x, y, w, h,
+      digits,
+      direction,
+      zero_first: ib.zero_first !== false,
+      cell_padding: 0.14,
+    });
+  });
+
+  const maxChoiceQ = blocks.reduce((m, b) => Math.max(m, b.start_q + b.question_count - 1), 0);
+  const usedQs = new Set(scoreByQ.keys());
+  let nextSubjQ = maxChoiceQ + 1;
+  const subjective_regions = [];
+  (Array.isArray(parsed.subjective_regions) ? parsed.subjective_regions : []).forEach((sr, idx) => {
+    if (!sr || typeof sr !== 'object') return;
+    const rawBox = extractHomeworkItemBbox(sr, boxOrder, imgW, imgH);
+    if (rawBox.length !== 4) return;
+    const [x, y, w, h] = clamp(rawBox);
+    let qNo = Number(sr.question_no) || nextSubjQ;
+    while (usedQs.has(qNo)) qNo++;
+    usedQs.add(qNo);
+    nextSubjQ = Math.max(nextSubjQ + 1, qNo + 1);
+    subjective_regions.push({
+      id: `auto_subj_${idx + 1}`,
+      question_no: qNo,
+      question_label: String(sr.question_label || qNo).trim(),
+      question_type: String(sr.question_type || '').toLowerCase() === 'blank' ? 'blank' : 'subjective',
+      x, y, w, h,
+      max_score: Math.max(0, Number(sr.max_score ?? 4) || 0),
+      answer: '',
+      rubric: '',
+    });
+  });
+
+  const answer_key = [];
+  for (const qNo of [...scoreByQ.keys()].sort((a, b) => a - b)) {
+    answer_key.push({ question_no: qNo, question_label: String(qNo), question_type: 'choice', answer: 'A', score: scoreByQ.get(qNo), rubric: '' });
+  }
+  for (const sr of [...subjective_regions].sort((a, b) => a.question_no - b.question_no)) {
+    answer_key.push({ question_no: sr.question_no, question_label: sr.question_label, question_type: sr.question_type, answer: '', score: sr.max_score, rubric: '' });
+  }
+
+  return {
+    method: 'ai_vision',
+    title_guess: String(parsed.title_guess || '').trim(),
+    subject_guess: String(parsed.subject_guess || '').trim(),
+    blocks,
+    id_blocks,
+    name_regions,
+    subjective_regions,
+    answer_key,
+    message: `AI 已自动识别 ${blocks.length} 个选择题区、${id_blocks.length} 个考号区、${subjective_regions.length} 个非选择题区，请核对微调后保存`,
+  };
+}
+
+async function aiParseSheetToDesigner(imgCanvas, settings) {
+  const prompt =
+    '你是一位专业答题卡排版分析师。请提取图中这张答题卡/试卷的版面结构，生成可重建同款排版的设计器配置 JSON：\n' +
+    "1. 判断整体风格：红卡还是黑白卡 (theme: 'red' 或 'bw')，气泡形状是圆圈还是方框 (bubble_shape: 'circle' 或 'rect')；\n" +
+    "2. 提取标题 (title)、副标题提示 (subtitle)、学科 (subject)、顶部学生信息字段列表 (header_fields，如 ['班级', '姓名'])；\n" +
+    '3. 若有 0-9 考号涂卡区，提取位数 id_digits（没有填 0）；\n' +
+    '4. 提取选择题每个分栏 (choice_groups)：start_q、question_count、option_count、score_per_q（如第1栏1-12题，第2栏13-16题）；\n' +
+    '5. 若下方有非选择题（如第Ⅱ卷填空、简答、读图题），提取 subjective_items：question_no、question_label、question_type（blank 或 subjective）、max_score、lines（留几行横线，读图或纯空白框填 0）、box_height（作图空白框高度像素 140~260，横线题填 0）、prompt_hint。\n\n' +
+    '请严格返回 JSON 对象：\n' +
+    '{\n' +
+    '  "title": "学业质量检测答题卡",\n' +
+    '  "subtitle": "第Ⅰ卷（选择题） · 请用 2B 铅笔将对应选项涂黑涂实",\n' +
+    '  "subject": "历史",\n' +
+    '  "theme": "bw",\n' +
+    '  "bubble_shape": "circle",\n' +
+    '  "show_fiducials": true,\n' +
+    '  "header_fields": ["班级", "姓名"],\n' +
+    '  "id_digits": 4,\n' +
+    '  "id_title": "考号填涂区",\n' +
+    '  "choice_section_title": "一、选择题",\n' +
+    '  "choice_groups": [{"start_q": 1, "question_count": 12, "option_count": 4, "score_per_q": 3}, {"start_q": 13, "question_count": 4, "option_count": 4, "score_per_q": 3}],\n' +
+    '  "subjective_section_title": "二、非选择题",\n' +
+    '  "subjective_items": [{"question_no": 17, "question_label": "17(1)", "question_type": "subjective", "max_score": 14, "lines": 4, "box_height": 0, "prompt_hint": "答："}]\n' +
+    '}';
+
+  const { parsed } = await callVisionModelJson(imgCanvas, prompt, settings, 60000);
+  const rawGroups = Array.isArray(parsed.choice_groups) ? parsed.choice_groups : [];
+  const choice_groups = [];
+  let runningQ = 1;
+  for (const g of rawGroups) {
+    if (!g || typeof g !== 'object') continue;
+    const sq = Math.max(1, Number(g.start_q) || runningQ);
+    const qc = Math.max(1, Math.min(60, Number(g.question_count) || 5));
+    const oc = Math.max(2, Math.min(8, Number(g.option_count) || 4));
+    const spq = Math.max(0.5, Number(g.score_per_q) || 2);
+    choice_groups.push({ start_q: sq, question_count: qc, option_count: oc, score_per_q: spq });
+    runningQ = sq + qc;
+  }
+  if (!choice_groups.length) {
+    choice_groups.push({ start_q: 1, question_count: 10, option_count: 4, score_per_q: 2 });
+    runningQ = 11;
+  }
+  const rawSubjs = Array.isArray(parsed.subjective_items) ? parsed.subjective_items : [];
+  const subjective_items = [];
+  rawSubjs.forEach((s, idx) => {
+    if (!s || typeof s !== 'object') return;
+    const qn = Math.max(1, Number(s.question_no) || (runningQ + idx));
+    let lines = Math.max(0, Math.min(16, Number(s.lines ?? 3) || 0));
+    let box_height = Math.max(0, Math.min(420, Number(s.box_height ?? 0) || 0));
+    if (lines === 0 && box_height === 0) box_height = 180;
+    subjective_items.push({
+      question_no: qn,
+      question_label: String(s.question_label || qn).trim(),
+      question_type: String(s.question_type || '').toLowerCase() === 'blank' ? 'blank' : 'subjective',
+      max_score: Math.max(0.5, Number(s.max_score) || 4),
+      lines,
+      box_height,
+      prompt_hint: String(s.prompt_hint || '').trim(),
+    });
+  });
+
+  const rawFields = Array.isArray(parsed.header_fields) ? parsed.header_fields.map((f) => String(f).trim()).filter(Boolean) : ['班级', '姓名'];
+  return {
+    title: String(parsed.title || '自定义测验答题卡').trim(),
+    subtitle: String(parsed.subtitle || '请使用 2B 铅笔将对应选项涂黑涂实 · 勿折叠或污损定位角标').trim(),
+    subject: String(parsed.subject || '').trim(),
+    theme: String(parsed.theme || 'bw').toLowerCase() === 'red' ? 'red' : 'bw',
+    bubble_shape: String(parsed.bubble_shape || 'circle').toLowerCase() === 'rect' ? 'rect' : 'circle',
+    show_fiducials: parsed.show_fiducials !== false,
+    header_fields: rawFields.length ? rawFields.slice(0, 5) : ['班级', '姓名'],
+    id_digits: Math.max(0, Math.min(12, Number(parsed.id_digits ?? 0) || 0)),
+    id_title: String(parsed.id_title || '考号填涂区').trim(),
+    choice_section_title: String(parsed.choice_section_title || '一、选择题').trim(),
+    choice_groups,
+    subjective_section_title: String(parsed.subjective_section_title || '二、非选择题').trim(),
+    subjective_items,
+  };
+}
+
 // ==================== GRADING PIPELINE ORCHESTRATOR ====================
 function summarizeSubmissionAnswers(answers) {
   const score = Number(answers.reduce((s, a) => s + Number(a.earned_score || 0), 0).toFixed(2));
@@ -4340,6 +5490,7 @@ async function processSingleSheetCanvas(session, exam, roster, existingSubmissio
     marginThreshold: Number(settings.omr_margin_threshold) || 0.09,
     multiPartialCredit: settings.multi_partial_credit !== false,
     adaptiveOmr: settings.adaptive_omr !== false,
+    skipQuestionNos: new Set((exam.subjective_regions || []).map((r) => r.question_no)),
   };
 
   let answers = gradeBubbles(templateCanvas, alignedCanvas, exam.blocks || [], exam.answer_key || [], omrOpts);
@@ -4347,6 +5498,9 @@ async function processSingleSheetCanvas(session, exam, roster, existingSubmissio
   if (!alignOk) {
     warnings.push('卷面自动定位失败，请点击「手动 4 点透视校正」拉正后重判。');
   }
+
+  const idBlocks = exam.id_blocks || [];
+  const idReadResult = idBlocks.length ? gradeIdBlocks(templateCanvas, alignedCanvas, idBlocks, omrOpts) : null;
 
   const nameCropCanvas = cropNameRegionsCanvas(alignedCanvas, exam.name_regions || []);
   const nameCropUrl = nameCropCanvas ? canvasToDataUrl(nameCropCanvas, 0.90) : '';
@@ -4361,26 +5515,43 @@ async function processSingleSheetCanvas(session, exam, roster, existingSubmissio
   let ocrRawText = '';
   let candidates = [];
   let nameNeedsReview = true;
+  let omrExplicitNo = '';
 
-  if (nameCropCanvas) {
-    if (aiEnabled) {
-      try {
-        const enhancedNameCanvas = enhanceHandwritingCanvas(nameCropCanvas) || nameCropCanvas;
-        const res = await aiRecognizeStudent(enhancedNameCanvas, roster, assignedIds, settings);
-        studentId = res.student_id;
-        matchConf = res.confidence;
-        ocrRawText = res.raw_text;
-        candidates = res.candidates;
-        nameNeedsReview = res.needs_review;
-      } catch (err) {
-        warnings.push(`AI 姓名识别失败（请在待复核区手动指定）：${err.message}`);
-      }
+  if (idReadResult && idReadResult.student_no) {
+    const omrMatch = matchStudentByOmrId(idReadResult.student_no, roster, assignedIds);
+    omrExplicitNo = idReadResult.student_no.replace(/\?/g, '');
+    ocrRawText = `涂卡考号:${idReadResult.student_no}`;
+    if (omrMatch.student_id !== null && !omrMatch.needs_review && !idReadResult.needs_review) {
+      studentId = omrMatch.student_id;
+      matchConf = omrMatch.confidence;
+      candidates = omrMatch.candidates;
+      nameNeedsReview = false;
+    } else if (omrMatch.candidates?.length) {
+      candidates = omrMatch.candidates;
     }
-  } else {
-    warnings.push('模板未框选姓名/学号区，请手动选择学生归属。');
   }
 
-  const { warnings: omrNameWarnings } = buildNameMatchWarnings(studentId, roster, assignedIds, ocrRawText);
+  if (studentId === null) {
+    if (nameCropCanvas) {
+      if (aiEnabled) {
+        try {
+          const enhancedNameCanvas = enhanceHandwritingCanvas(nameCropCanvas) || nameCropCanvas;
+          const res = await aiRecognizeStudent(enhancedNameCanvas, roster, assignedIds, settings);
+          studentId = res.student_id;
+          matchConf = res.confidence;
+          ocrRawText = ocrRawText ? `${ocrRawText} ${res.raw_text}`.trim() : res.raw_text;
+          if (res.candidates?.length) candidates = res.candidates;
+          nameNeedsReview = res.needs_review;
+        } catch (err) {
+          warnings.push(`AI 姓名识别失败（请在待复核区手动指定）：${err.message}`);
+        }
+      }
+    } else if (!idBlocks.length) {
+      warnings.push('模板未框选姓名/考号区，请手动选择学生归属。');
+    }
+  }
+
+  const { warnings: omrNameWarnings } = buildNameMatchWarnings(studentId, roster, assignedIds, ocrRawText, omrExplicitNo);
   for (const w of omrNameWarnings) {
     if (!warnings.includes(w)) warnings.push(w);
   }
@@ -4403,6 +5574,45 @@ async function processSingleSheetCanvas(session, exam, roster, existingSubmissio
     }
   }
 
+  const subjRegions = syncSubjectiveRegionsWithKey(exam.subjective_regions || [], exam.answer_key || []);
+  if (subjRegions.length > 0) {
+    let subjAnswers = [];
+    if (aiEnabled) {
+      try {
+        subjAnswers = await aiGradeSubjectiveRegions(alignedCanvas, subjRegions, settings, exam.subject || '');
+      } catch (err) {
+        warnings.push(`非选择题 AI 批阅失败，已转人工复核：${err.message}`);
+      }
+    }
+    const returnedQs = new Set(subjAnswers.map((a) => a.question_no));
+    for (const reg of subjRegions) {
+      if (!returnedQs.has(reg.question_no)) {
+        subjAnswers.push({
+          question_no: reg.question_no,
+          question_label: reg.question_label || String(reg.question_no),
+          question_type: reg.question_type || 'subjective',
+          standard_answer: reg.answer || '',
+          max_score: Number(reg.max_score || 0),
+          cv_choice: '',
+          ai_choice: '',
+          selected: '',
+          is_correct: false,
+          earned_score: 0,
+          confidence: 0,
+          status: 'blank',
+          needs_review: true,
+          verified_by: aiEnabled ? 'ai_subjective' : 'human',
+          ai_comment: aiEnabled ? '请人工复核该题得分' : '离线模式未启用视觉 AI，请人工打分',
+          bbox: [Number(reg.x.toFixed(4)), Number(reg.y.toFixed(4)), Number(reg.w.toFixed(4)), Number(reg.h.toFixed(4))],
+          option_scores: {},
+        });
+      }
+    }
+    const mergedMap = new Map(answers.map((a) => [a.question_no, a]));
+    for (const sa of subjAnswers) mergedMap.set(sa.question_no, sa);
+    answers = [...mergedMap.keys()].sort((a, b) => a - b).map((q) => mergedMap.get(q));
+  }
+
   // Generate per-question preview crops for review items (or all items lazily? let's store for review items + on-demand for any)
   const stu = roster.find((r) => r.id === studentId);
   const stuLabel = stu ? `${stu.student_no ? stu.student_no + ' ' : ''}${stu.name}` : '未匹配学生';
@@ -4419,12 +5629,15 @@ async function processSingleSheetCanvas(session, exam, roster, existingSubmissio
     sum.max_score,
     sum.correct_count,
     sum.total_questions,
+    { idBlocks, idReadResult, subjectiveRegions: subjRegions },
   );
 
   const qCrops = {};
   for (const a of answers) {
     if (a.needs_review) {
-      const qc = cropQuestionRowCanvas(alignedCanvas, exam.blocks || [], a.question_no);
+      const qc = a.question_type && a.question_type !== 'choice' && Array.isArray(a.bbox) && a.bbox.length === 4
+        ? cropHomeworkBboxCanvas(alignedCanvas, a.bbox)
+        : cropQuestionRowCanvas(alignedCanvas, exam.blocks || [], a.question_no);
       if (qc) qCrops[a.question_no] = canvasToDataUrl(qc, 0.85);
     }
   }
@@ -4479,8 +5692,34 @@ async function reprocessSubmissionWithManualPoints(sub, exam, roster, srcPts, us
     marginThreshold: Number(settings.omr_margin_threshold) || 0.09,
     multiPartialCredit: settings.multi_partial_credit !== false,
     adaptiveOmr: settings.adaptive_omr !== false,
+    skipQuestionNos: new Set((exam.subjective_regions || []).map((r) => r.question_no)),
   };
-  const answers = gradeBubbles(templateCanvas, alignedCanvas, exam.blocks || [], exam.answer_key || [], omrOpts);
+  let answers = gradeBubbles(templateCanvas, alignedCanvas, exam.blocks || [], exam.answer_key || [], omrOpts);
+  const idBlocks = exam.id_blocks || [];
+  const idReadResult = idBlocks.length ? gradeIdBlocks(templateCanvas, alignedCanvas, idBlocks, omrOpts) : null;
+  const subjRegions = syncSubjectiveRegionsWithKey(exam.subjective_regions || [], exam.answer_key || []);
+  if (subjRegions.length > 0) {
+    const prevByQ = new Map((sub.answers || []).map((a) => [a.question_no, a]));
+    const mergedMap = new Map(answers.map((a) => [a.question_no, a]));
+    for (const reg of subjRegions) {
+      mergedMap.set(
+        reg.question_no,
+        prevByQ.get(reg.question_no) || {
+          question_no: reg.question_no,
+          question_label: reg.question_label || String(reg.question_no),
+          question_type: reg.question_type || 'subjective',
+          standard_answer: reg.answer || '',
+          max_score: Number(reg.max_score || 0),
+          cv_choice: '', ai_choice: '', selected: '',
+          is_correct: false, earned_score: 0, confidence: 0, status: 'blank', needs_review: true,
+          verified_by: 'human', ai_comment: '校正后请点 AI 重判或人工打分',
+          bbox: [Number(reg.x.toFixed(4)), Number(reg.y.toFixed(4)), Number(reg.w.toFixed(4)), Number(reg.h.toFixed(4))],
+          option_scores: {},
+        },
+      );
+    }
+    answers = [...mergedMap.keys()].sort((a, b) => a - b).map((q) => mergedMap.get(q));
+  }
   const nameCropCanvas = cropNameRegionsCanvas(alignedCanvas, exam.name_regions || []);
   const nameCropUrl = nameCropCanvas ? canvasToDataUrl(nameCropCanvas, 0.90) : sub.name_crop_url;
 
@@ -4498,12 +5737,15 @@ async function reprocessSubmissionWithManualPoints(sub, exam, roster, srcPts, us
     sum.max_score,
     sum.correct_count,
     sum.total_questions,
+    { idBlocks, idReadResult, subjectiveRegions: subjRegions },
   );
 
   const qCrops = {};
   for (const a of answers) {
     if (a.needs_review) {
-      const qc = cropQuestionRowCanvas(alignedCanvas, exam.blocks || [], a.question_no);
+      const qc = a.question_type && a.question_type !== 'choice' && Array.isArray(a.bbox) && a.bbox.length === 4
+        ? cropHomeworkBboxCanvas(alignedCanvas, a.bbox)
+        : cropQuestionRowCanvas(alignedCanvas, exam.blocks || [], a.question_no);
       if (qc) qCrops[a.question_no] = canvasToDataUrl(qc, 0.85);
     }
   }
@@ -4598,7 +5840,17 @@ async function updateSubmissionOverride(sub, exam, roster, patch, multiPartialCr
   const stuLabel = studentName ? `${studentNo ? studentNo + ' ' : ''}${studentName}` : '未匹配学生';
   const annotatedCanvas = exam.exam_mode === 'homework_ai'
     ? renderAnnotatedHomeworkCanvas(alignedCanvas, answers, stuLabel, sum.score, sum.max_score, sum.correct_count, sum.total_questions)
-    : renderAnnotatedSheetCanvas(alignedCanvas, exam.blocks || [], answers, stuLabel, sum.score, sum.max_score, sum.correct_count, sum.total_questions);
+    : renderAnnotatedSheetCanvas(
+        alignedCanvas,
+        exam.blocks || [],
+        answers,
+        stuLabel,
+        sum.score,
+        sum.max_score,
+        sum.correct_count,
+        sum.total_questions,
+        { idBlocks: exam.id_blocks || [], subjectiveRegions: syncSubjectiveRegionsWithKey(exam.subjective_regions || [], exam.answer_key || []) },
+      );
 
   let nextWarningMessage = String(sub.warning_message || '');
   if ('student_id' in patch || patch.confirm_name) {
@@ -4683,13 +5935,31 @@ async function reverifySubmissionWithAi(sub, exam, roster, settings, mode = 'ful
     return updated;
   }
 
+  const choiceQs = new Set(sub.answers.filter((a) => !a.question_type || a.question_type === 'choice').map((a) => a.question_no));
   const targetQs = new Set(
     mode === 'full_cross_check'
-      ? sub.answers.map((a) => a.question_no)
-      : sub.answers.filter((a) => a.needs_review).map((a) => a.question_no),
+      ? [...choiceQs]
+      : sub.answers.filter((a) => (!a.question_type || a.question_type === 'choice') && a.needs_review).map((a) => a.question_no),
   );
-  const aiAns = await aiVerifyQuestions(alignedCanvas, exam.blocks || [], targetQs, settings);
-  const nextAnswers = applyAiBubbleResults(sub.answers, aiAns, mode, settings.multi_partial_credit !== false);
+  const aiAns = targetQs.size > 0 && (exam.blocks || []).length > 0
+    ? await aiVerifyQuestions(alignedCanvas, exam.blocks || [], targetQs, settings)
+    : {};
+  let nextAnswers = applyAiBubbleResults(sub.answers, aiAns, mode, settings.multi_partial_credit !== false);
+  const subjRegions = syncSubjectiveRegionsWithKey(exam.subjective_regions || [], exam.answer_key || []);
+  if (subjRegions.length > 0) {
+    const subjTargets = mode === 'full_cross_check'
+      ? subjRegions
+      : subjRegions.filter((r) => nextAnswers.some((a) => a.question_no === r.question_no && a.needs_review));
+    if (subjTargets.length > 0) {
+      const subjRes = await aiGradeSubjectiveRegions(alignedCanvas, subjTargets, settings, exam.subject || '');
+      if (subjRes.length > 0) {
+        const m = new Map(nextAnswers.map((a) => [a.question_no, a]));
+        for (const sa of subjRes) m.set(sa.question_no, sa);
+        nextAnswers = [...m.keys()].sort((a, b) => a - b).map((q) => m.get(q));
+      }
+    }
+  }
+
   const sum = summarizeSubmissionAnswers(nextAnswers);
   const needsReviewCount = sum.bubble_review_count + (sub.name_needs_review ? 1 : 0);
   const stuLabel = sub.student_name ? `${sub.student_no ? sub.student_no + ' ' : ''}${sub.student_name}` : '未匹配学生';
@@ -4703,11 +5973,14 @@ async function reverifySubmissionWithAi(sub, exam, roster, settings, mode = 'ful
     sum.max_score,
     sum.correct_count,
     sum.total_questions,
+    { idBlocks: exam.id_blocks || [], subjectiveRegions: subjRegions },
   );
   const qCrops = { ...(sub.question_crops || {}) };
   for (const a of nextAnswers) {
     if (a.needs_review && !qCrops[a.question_no]) {
-      const qc = cropQuestionRowCanvas(alignedCanvas, exam.blocks || [], a.question_no);
+      const qc = a.question_type && a.question_type !== 'choice' && Array.isArray(a.bbox) && a.bbox.length === 4
+        ? cropHomeworkBboxCanvas(alignedCanvas, a.bbox)
+        : cropQuestionRowCanvas(alignedCanvas, exam.blocks || [], a.question_no);
       if (qc) qCrops[a.question_no] = canvasToDataUrl(qc, 0.85);
     }
   }
@@ -5191,6 +6464,418 @@ function generateStandardAnswerSheet(cfg) {
     ref_corners: refCorners,
     has_fiducials: true,
     answer_key: answerKey,
+  };
+}
+
+const CUSTOM_DESIGNER_PRESETS = [
+  {
+    id: 'hybrid_circle_id',
+    label: '黑白圆圈机读卡+4位考号+非选择(试卷同款)',
+    config: {
+      title: '学业质量检测答题卡',
+      subtitle: '第Ⅰ卷（选择题）请用 2B 铅笔将对应圆圈涂黑涂实 · 第Ⅱ卷请用黑色签字笔作答',
+      subject: '历史',
+      theme: 'bw',
+      bubble_shape: 'circle',
+      show_fiducials: true,
+      header_fields: ['班级', '姓名'],
+      id_digits: 4,
+      id_title: '考号填涂区',
+      choice_section_title: '一、选择题',
+      choice_groups: [
+        { start_q: 1, question_count: 12, option_count: 4, score_per_q: 3 },
+        { start_q: 13, question_count: 4, option_count: 4, score_per_q: 3 },
+      ],
+      subjective_section_title: '二、非选择题',
+      subjective_items: [
+        { question_no: 17, question_label: '17(1)', question_type: 'subjective', max_score: 14, lines: 4, box_height: 0, prompt_hint: '答：' },
+        { question_no: 18, question_label: '17(2)', question_type: 'subjective', max_score: 2, lines: 0, box_height: 220, prompt_hint: '（作图 / 读图作答区）' },
+      ],
+    },
+  },
+  {
+    id: 'standard_red_20',
+    label: '标准 20 题红卡（抗蓝笔）',
+    config: {
+      title: '课堂随堂小测答题卡',
+      subtitle: '请用 2B 铅笔或黑/蓝水笔将对应选项涂满涂实 · 勿折叠或污损四角定位黑块',
+      subject: '',
+      theme: 'red',
+      bubble_shape: 'rect',
+      show_fiducials: true,
+      header_fields: ['姓名', '班级', '学号'],
+      id_digits: 0,
+      id_title: '考号填涂区',
+      choice_section_title: '一、选择题',
+      choice_groups: [
+        { start_q: 1, question_count: 10, option_count: 4, score_per_q: 2 },
+        { start_q: 11, question_count: 10, option_count: 4, score_per_q: 2 },
+      ],
+      subjective_section_title: '二、非选择题',
+      subjective_items: [],
+    },
+  },
+  {
+    id: 'exam_40_6id',
+    label: '40 题机读卡 + 6位考号',
+    config: {
+      title: '阶段检测答题卡',
+      subtitle: '请先在右侧填写并填涂 6 位考号，再填涂选择题答案',
+      subject: '',
+      theme: 'bw',
+      bubble_shape: 'circle',
+      show_fiducials: true,
+      header_fields: ['班级', '姓名'],
+      id_digits: 6,
+      id_title: '考号填涂区',
+      choice_section_title: '一、选择题',
+      choice_groups: [
+        { start_q: 1, question_count: 15, option_count: 4, score_per_q: 2 },
+        { start_q: 16, question_count: 15, option_count: 4, score_per_q: 2 },
+        { start_q: 31, question_count: 10, option_count: 4, score_per_q: 2 },
+      ],
+      subjective_section_title: '二、非选择题',
+      subjective_items: [],
+    },
+  },
+];
+
+function renderCustomAnswerSheet(cfg) {
+  const groups = cfg.choice_groups?.length
+    ? cfg.choice_groups
+    : [{ start_q: 1, question_count: 10, option_count: 4, score_per_q: 2 }];
+  const subjItems = cfg.subjective_items || [];
+  const idDigits = Math.max(0, Math.min(12, Number(cfg.id_digits) || 0));
+  const isRed = cfg.theme === 'red';
+  const isCircle = cfg.bubble_shape !== 'rect';
+  const showFid = cfg.show_fiducials !== false;
+
+  const W = 1240;
+  const maxGroupRows = Math.max(...groups.map((g) => Math.max(1, Number(g.question_count) || 1)), 10);
+  const choiceContentH = Math.max(idDigits > 0 ? 430 : 280, maxGroupRows * 38 + 70);
+  const subjectiveNeedH = subjItems.reduce((acc, item) => {
+    const linesH = (Number(item.lines) || 0) * 52;
+    const boxH = Number(item.box_height) || 0;
+    return acc + Math.max(84, linesH + boxH + 54) + 22;
+  }, 0);
+
+  const headerEndY = 230;
+  const choiceStartY = headerEndY + 20;
+  const subjSectionGap = subjItems.length > 0 ? 74 : 40;
+  const H = Math.max(1754, Math.ceil(choiceStartY + choiceContentH + subjSectionGap + subjectiveNeedH + 70));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, W, H);
+
+  const ink = isRed ? '#dc2626' : '#1e293b';
+  const softFill = isRed ? '#fef2f2' : '#f8fafc';
+  const lineMuted = isRed ? '#fca5a5' : '#cbd5e1';
+  const fontFam = '"PingFang SC", "Microsoft YaHei", sans-serif';
+
+  let refCorners = null;
+  if (showFid) {
+    const fSize = 32;
+    const fPad = 38;
+    const fidCenters = [
+      [fPad + fSize / 2, fPad + fSize / 2],
+      [W - fPad - fSize / 2, fPad + fSize / 2],
+      [W - fPad - fSize / 2, H - fPad - fSize / 2],
+      [fPad + fSize / 2, H - fPad - fSize / 2],
+    ];
+    ctx.fillStyle = '#0f172a';
+    for (const [cx, cy] of fidCenters) {
+      ctx.fillRect(cx - fSize / 2, cy - fSize / 2, fSize, fSize);
+    }
+    refCorners = fidCenters.map(([cx, cy]) => [cx / W, cy / H]);
+  }
+
+  const titleTxt = (cfg.title || '自定义测验答题卡').trim();
+  const subjTxt = (cfg.subject || '').trim();
+  ctx.fillStyle = ink;
+  ctx.textAlign = 'center';
+  ctx.font = `800 34px ${fontFam}`;
+  ctx.fillText(subjTxt ? `${titleTxt}（${subjTxt}）` : titleTxt, W / 2, 82);
+  ctx.fillStyle = '#475569';
+  ctx.font = `500 17px ${fontFam}`;
+  ctx.fillText((cfg.subtitle || '请使用 2B 铅笔将对应选项涂黑涂实 · 请保持卡面整洁').trim(), W / 2, 116);
+  ctx.textAlign = 'left';
+
+  const nameBox = { x: 88, y: 138, w: W - 176, h: 74 };
+  ctx.fillStyle = softFill;
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 2;
+  ctx.fillRect(nameBox.x, nameBox.y, nameBox.w, nameBox.h);
+  ctx.strokeRect(nameBox.x, nameBox.y, nameBox.w, nameBox.h);
+
+  const fields = cfg.header_fields?.length ? cfg.header_fields : ['班级', '姓名'];
+  const fieldColW = (nameBox.w - 40) / fields.length;
+  ctx.fillStyle = ink;
+  ctx.font = `700 20px ${fontFam}`;
+  fields.forEach((f, idx) => {
+    ctx.fillText(`${f}：_____________`, nameBox.x + 24 + idx * fieldColW, nameBox.y + 45);
+  });
+
+  const name_regions = [{
+    id: 'des_name_1',
+    label: fields.join('/'),
+    x: Number((nameBox.x / W).toFixed(4)),
+    y: Number((nameBox.y / H).toFixed(4)),
+    w: Number((nameBox.w / W).toFixed(4)),
+    h: Number((nameBox.h / H).toFixed(4)),
+  }];
+
+  const cardX = 88;
+  const cardY = choiceStartY + 34;
+  const cardW = W - 176;
+  const cardH = choiceContentH;
+  const choiceTotalScore = groups.reduce((s, g) => s + (Number(g.question_count) || 0) * (Number(g.score_per_q) || 0), 0);
+  ctx.fillStyle = ink;
+  ctx.font = `700 22px ${fontFam}`;
+  ctx.fillText(`${(cfg.choice_section_title || '一、选择题').trim()}（共 ${choiceTotalScore} 分）`, cardX, choiceStartY + 22);
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 2.4;
+  ctx.strokeRect(cardX, cardY, cardW, cardH);
+
+  const id_blocks = [];
+  let choiceAreaW = cardW - 44;
+
+  if (idDigits > 0) {
+    const idColW = Math.max(26, Math.min(44, Math.floor(290 / Math.max(idDigits, 4))));
+    const idGridW = idDigits * idColW + 24;
+    const idOuterW = Math.max(idGridW + 20, 175);
+    const idOuterX = cardX + cardW - idOuterW;
+    choiceAreaW = idOuterX - cardX - 24;
+
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(idOuterX, cardY);
+    ctx.lineTo(idOuterX, cardY + cardH);
+    ctx.stroke();
+
+    const actualGridW = idDigits * idColW;
+    const gridX = idOuterX + (idOuterW - actualGridW) / 2;
+    const writeBoxY = cardY + 14;
+    const writeBoxH = 38;
+    ctx.font = `600 13px ${fontFam}`;
+    ctx.fillStyle = '#475569';
+    ctx.textAlign = 'center';
+    ctx.fillText((cfg.id_title || '考号填涂区').trim(), idOuterX + idOuterW / 2, writeBoxY + 10);
+
+    const wbTop = writeBoxY + 18;
+    for (let d = 0; d < idDigits; d++) {
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(gridX + d * idColW + 2, wbTop, idColW - 4, writeBoxH);
+    }
+
+    const matY = wbTop + writeBoxH + 14;
+    const matH = Math.min(cardH - (matY - cardY) - 18, 340);
+    const rowH = matH / 10;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(gridX, matY, actualGridW, matH);
+
+    for (let d = 0; d < idDigits; d++) {
+      const cx = gridX + d * idColW;
+      for (let num = 0; num < 10; num++) {
+        const cy = matY + num * rowH;
+        const centerX = cx + idColW / 2;
+        const centerY = cy + rowH / 2;
+        const radius = Math.max(7, Math.min(idColW, rowH) * 0.34);
+        ctx.strokeStyle = ink;
+        ctx.lineWidth = 1.4;
+        if (isCircle) {
+          ctx.beginPath();
+          ctx.arc(centerX, centerY, radius, 0, Math.PI * 2);
+          ctx.stroke();
+        } else {
+          ctx.strokeRect(centerX - radius, centerY - radius * 0.85, radius * 2, radius * 1.7);
+        }
+        ctx.fillStyle = ink;
+        ctx.font = `600 ${Math.max(10, Math.round(radius * 1.05))}px sans-serif`;
+        ctx.fillText(String(num), centerX, centerY + 4);
+      }
+    }
+    ctx.textAlign = 'left';
+
+    id_blocks.push({
+      id: 'des_id_1',
+      label: (cfg.id_title || '考号填涂区').trim(),
+      x: Number((gridX / W).toFixed(4)),
+      y: Number((matY / H).toFixed(4)),
+      w: Number((actualGridW / W).toFixed(4)),
+      h: Number((matH / H).toFixed(4)),
+      digits: idDigits,
+      direction: 'vertical',
+      zero_first: true,
+      cell_padding: 0.14,
+    });
+  }
+
+  const numCols = groups.length;
+  const groupColGap = Math.max(20, Math.min(44, Math.floor(choiceAreaW * 0.04)));
+  const singleGroupW = (choiceAreaW - groupColGap * (numCols - 1)) / numCols;
+  const blocks = [];
+  const answer_key = [];
+  const padQNo = 46;
+
+  groups.forEach((grp, idx) => {
+    const startQ = Math.max(1, Number(grp.start_q) || 1);
+    const qCnt = Math.max(1, Number(grp.question_count) || 5);
+    const optCnt = Math.max(2, Math.min(8, Number(grp.option_count) || 4));
+    const spq = Math.max(0, Number(grp.score_per_q) || 2);
+    const letters = OPTION_LABELS.slice(0, optCnt).split('');
+
+    const gx = cardX + 22 + idx * (singleGroupW + groupColGap);
+    const gy = cardY + 26;
+    const boxX = gx + padQNo;
+    const boxW = Math.max(60, Math.min(singleGroupW - padQNo - 6, optCnt * 46));
+    const boxH = Math.min(qCnt * 38, cardH - 52);
+    const cellW = boxW / optCnt;
+    const cellH = boxH / qCnt;
+
+    for (let r = 0; r < qCnt; r++) {
+      const qNo = startQ + r;
+      const ry = gy + r * cellH;
+      if (r % 2 === 1) {
+        ctx.fillStyle = softFill;
+        ctx.fillRect(gx + 4, ry, boxX - gx + boxW, cellH);
+      }
+      ctx.fillStyle = ink;
+      ctx.font = '700 15px sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(String(qNo), boxX - 10, ry + cellH / 2 + 5);
+
+      ctx.textAlign = 'center';
+      for (let o = 0; o < optCnt; o++) {
+        const cx = boxX + (o + 0.5) * cellW;
+        const cy = ry + cellH / 2;
+        const rad = Math.max(7, Math.min(cellW, cellH) * 0.34);
+        ctx.strokeStyle = ink;
+        ctx.lineWidth = 1.5;
+        if (isCircle) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+          ctx.stroke();
+        } else {
+          ctx.strokeRect(cx - rad * 1.05, cy - rad * 0.85, rad * 2.1, rad * 1.7);
+        }
+        ctx.fillStyle = ink;
+        ctx.font = `600 ${Math.max(10, Math.round(rad * 1.05))}px sans-serif`;
+        ctx.fillText(letters[o], cx, cy + 4);
+      }
+      answer_key.push({ question_no: qNo, question_label: String(qNo), question_type: 'choice', answer: letters[r % optCnt], score: spq, rubric: '' });
+    }
+    ctx.textAlign = 'left';
+
+    blocks.push({
+      id: `des_b_${idx + 1}`,
+      x: Number((boxX / W).toFixed(4)),
+      y: Number((gy / H).toFixed(4)),
+      w: Number((boxW / W).toFixed(4)),
+      h: Number((boxH / H).toFixed(4)),
+      start_q: startQ,
+      question_count: qCnt,
+      option_count: optCnt,
+      direction: 'horizontal',
+      cell_padding: 0.14,
+    });
+  });
+
+  const subjective_regions = [];
+  if (subjItems.length > 0) {
+    let curY = cardY + cardH + 46;
+    const subjTotalScore = subjItems.reduce((s, item) => s + (Number(item.max_score) || 0), 0);
+    ctx.fillStyle = ink;
+    ctx.font = `700 22px ${fontFam}`;
+    ctx.fillText(`${(cfg.subjective_section_title || '二、非选择题').trim()}（共 ${subjTotalScore} 分）`, cardX, curY);
+    curY += 18;
+
+    subjItems.forEach((item, idx) => {
+      const qNo = Math.max(1, Number(item.question_no) || 17 + idx);
+      const qLabel = (item.question_label || String(qNo)).trim();
+      const maxSc = Math.max(0, Number(item.max_score) || 4);
+      const lines = Math.max(0, Number(item.lines) || 0);
+      const boxH = Math.max(0, Number(item.box_height) || 0);
+      const promptHint = (item.prompt_hint || '').trim();
+      const regionH = Math.max(82, lines * 52 + boxH + 46);
+      const rx = cardX;
+      const ry = curY;
+      const rw = cardW;
+
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(rx, ry, rw, regionH);
+
+      ctx.fillStyle = ink;
+      ctx.font = `700 18px ${fontFam}`;
+      ctx.fillText(`${qLabel}（${maxSc}分）${promptHint ? '  ' + promptHint : ''}`, rx + 18, ry + 30);
+
+      let lineY = ry + 66;
+      for (let l = 0; l < lines; l++) {
+        ctx.strokeStyle = lineMuted;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(rx + 24, lineY);
+        ctx.lineTo(rx + rw - 24, lineY);
+        ctx.stroke();
+        lineY += 52;
+      }
+
+      if (boxH > 0) {
+        const innerY = lines > 0 ? lineY - 20 : ry + 46;
+        const innerH = Math.max(60, ry + regionH - innerY - 16);
+        ctx.strokeStyle = lineMuted;
+        ctx.setLineDash([8, 5]);
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(rx + 24, innerY, rw - 48, innerH);
+        ctx.setLineDash([]);
+      }
+
+      subjective_regions.push({
+        id: `des_subj_${idx + 1}`,
+        question_no: qNo,
+        question_label: qLabel,
+        question_type: item.question_type === 'blank' ? 'blank' : 'subjective',
+        x: Number((rx / W).toFixed(4)),
+        y: Number((ry / H).toFixed(4)),
+        w: Number((rw / W).toFixed(4)),
+        h: Number((regionH / H).toFixed(4)),
+        max_score: maxSc,
+        answer: '',
+        rubric: '',
+      });
+
+      answer_key.push({
+        question_no: qNo,
+        question_label: qLabel,
+        question_type: item.question_type === 'blank' ? 'blank' : 'subjective',
+        answer: '',
+        score: maxSc,
+        rubric: '',
+      });
+
+      curY += regionH + 20;
+    });
+  }
+
+  answer_key.sort((a, b) => a.question_no - b.question_no);
+  return {
+    blankDataUrl: canvas.toDataURL('image/png'),
+    canvas,
+    width: W,
+    height: H,
+    blocks,
+    id_blocks,
+    name_regions,
+    subjective_regions,
+    ref_corners: refCorners,
+    has_fiducials: showFid,
+    answer_key,
   };
 }
 
@@ -5958,9 +7643,15 @@ async function renderExamsListPage(root) {
       <div class="page-head">
         <div>
           <h1 class="page-title">测验模板与标准答案</h1>
-          <p class="page-sub">上传空白试卷后框选涂卡区与手写姓名区，或直接使用「标准答题卡生成器」一键生成可打印答题卡。</p>
+          <p class="page-sub">支持上传答题卡一键自动建模板、混批考号/主观题，以及自定义答题卡设计打印。</p>
         </div>
-        <button class="btn btn-dark" id="btn-open-gen-sheet">🖨️ 一键生成可打印标准答题卡</button>
+        <div class="row">
+          <label class="btn btn-purple" style="margin:0;cursor:pointer">
+            📤 上传答题卡 · 一键自动建模板
+            <input type="file" id="btn-auto-create-sheet" accept="image/*,.pdf" class="hidden" />
+          </label>
+          <button class="btn btn-dark" id="btn-open-gen-sheet">🎨 自定义答题卡设计器</button>
+        </div>
       </div>
 
       <form id="exam-create-form" class="card card-pad stack">
@@ -6008,7 +7699,7 @@ async function renderExamsListPage(root) {
                   <div style="min-width:0">
                     <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(ex.title)}</div>
                     <div style="font-size:12px;color:var(--text-muted);margin-top:2px">
-                      ${ex.subject ? esc(ex.subject) + ' · ' : ''}${ex.exam_mode === 'homework_ai' ? '全题型直批 · ' : ''}${(ex.answer_key || []).length} 题 · 满分 ${ex.total_score || 0} 分
+                      ${ex.subject ? esc(ex.subject) + ' · ' : ''}${ex.exam_mode === 'homework_ai' ? '全题型直批 · ' : `${(ex.blocks || []).length} 涂卡${(ex.id_blocks || []).length ? `/${ex.id_blocks.length} 考号` : ''}${(ex.subjective_regions || []).length ? `/${ex.subjective_regions.length} 主观` : ''} · `}${(ex.answer_key || []).length} 题 · 满分 ${ex.total_score || 0} 分
                     </div>
                   </div>
                   <button class="btn btn-xs btn-danger-ghost" onclick="event.stopPropagation();deleteExamAction(${ex.id})">删除</button>
@@ -6029,7 +7720,55 @@ async function renderExamsListPage(root) {
     await openExamEditor(created.id);
   };
 
-  document.getElementById('btn-open-gen-sheet').onclick = () => openStandardSheetGeneratorModal(null);
+  document.getElementById('btn-open-gen-sheet').onclick = () => openCustomSheetDesignerModal(null);
+
+  const autoCreateInp = document.getElementById('btn-auto-create-sheet');
+  if (autoCreateInp) {
+    autoCreateInp.onchange = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        showToast('正在上传并自动识别答题卡版面...', 'info', 4500);
+        const canvases = await fileToCanvases(file, 2000);
+        if (!canvases.length) throw new Error('未能解析出图像');
+        const c = canvases[0];
+        const settings = await DB.getSettings();
+        const aiEnabled = (settings.ai_provider === 'gemini' || settings.ai_provider === 'openai_compatible') && Boolean((settings.ai_api_key || '').trim());
+        let detected;
+        if (aiEnabled) {
+          try {
+            detected = await aiDetectSheetLayout(c, settings);
+          } catch (err) {
+            detected = detectLayoutOfflineCanvas(c);
+            detected.message = `AI 识别异常（${err.message}），已回退本地轮廓检测`;
+          }
+        } else {
+          detected = detectLayoutOfflineCanvas(c);
+        }
+        const baseName = file.name.replace(/\.[^.]+$/, '') || '自动识别答题卡模板';
+        const created = await DB.createExam({
+          title: detected.title_guess || baseName,
+          subject: detected.subject_guess || '',
+          exam_mode: 'omr',
+          blank_image_url: canvasToDataUrl(c, 0.92),
+          image_width: c.width,
+          image_height: c.height,
+          blocks: detected.blocks || [],
+          id_blocks: detected.id_blocks || [],
+          name_regions: detected.name_regions || [],
+          subjective_regions: detected.subjective_regions || [],
+          answer_key: detected.answer_key || [],
+          total_score: (detected.answer_key || []).reduce((s, a) => s + (Number(a.score) || 0), 0),
+        });
+        showToast(detected.message || '已自动识别并创建模板，请核对框体与答案后保存', 'success', 4500);
+        await openExamEditor(created.id);
+      } catch (err) {
+        showToast('自动建模板失败：' + err.message, 'error');
+      } finally {
+        e.target.value = '';
+      }
+    };
+  }
 }
 
 async function deleteExamAction(id) {
@@ -6039,98 +7778,271 @@ async function deleteExamAction(id) {
 }
 
 function openStandardSheetGeneratorModal(targetExamId = null) {
+  return openCustomSheetDesignerModal(targetExamId);
+}
+
+function openCustomSheetDesignerModal(targetExamId = null) {
+  let cfg = JSON.parse(JSON.stringify(CUSTOM_DESIGNER_PRESETS[0].config));
+  let currentGen = null;
+
   const modal = document.getElementById('modal-root');
   modal.innerHTML = `
     <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
-      <div class="modal-panel" style="max-width:960px">
+      <div class="modal-panel" style="max-width:1080px;max-height:92vh;display:flex;flex-direction:column">
         <div class="modal-head">
-          <strong>🖨️ 标准答题卡生成器（带四角定位黑标 · 自动完成模板标定）</strong>
-          <button class="btn btn-xs" onclick="closeModal()">✕</button>
+          <div>
+            <strong>🎨 自定义答题卡设计器（自动标定 · 可打印 · 支持照图生成）</strong>
+            <div style="font-size:11.5px;color:var(--text-muted)">支持多栏选择题、圆圈/方框样式、考号涂卡区与第Ⅱ卷非选择题作答区</div>
+          </div>
+          <div class="row">
+            <label class="btn btn-sm btn-purple" style="margin:0;cursor:pointer">
+              📷 照图生成（上传旧答题卡）
+              <input type="file" id="des-clone-inp" accept="image/*,.pdf" class="hidden" />
+            </label>
+            <button class="btn btn-xs" onclick="closeModal()">✕</button>
+          </div>
         </div>
-        <div class="modal-body grid-12">
-          <div class="col-5 stack">
+        <div class="modal-body grid-12" style="flex:1;overflow:hidden">
+          <div id="des-controls" class="col-5 stack" style="overflow-y:auto;max-height:70vh;padding-right:6px">
             <div>
-              <label class="field-label">试卷标题</label>
-              <input id="sg-title" class="input" value="课堂随堂小测答题卡" />
-            </div>
-            <div class="grid-2">
-              <div>
-                <label class="field-label">学科</label>
-                <input id="sg-subj" class="input" placeholder="如：语文/数学" />
-              </div>
-              <div>
-                <label class="field-label">卡面配色</label>
-                <select id="sg-theme" class="select">
-                  <option value="red">红卡印刷风（抗蓝笔）</option>
-                  <option value="bw">黑白简洁风（普通打印）</option>
-                </select>
+              <label class="field-label">快速预设</label>
+              <div class="row" style="flex-wrap:wrap;gap:6px">
+                ${CUSTOM_DESIGNER_PRESETS.map((p, idx) => `<button type="button" class="btn btn-xs" data-des-preset="${idx}">${esc(p.label)}</button>`).join('')}
               </div>
             </div>
-            <div class="grid-3">
-              <div>
-                <label class="field-label">总题数 (5-100)</label>
-                <input id="sg-qcount" type="number" min="5" max="100" class="input" value="20" />
+            <div class="card card-pad stack" style="background:var(--surface-muted)">
+              <strong style="font-size:12.5px">1. 卡面样式与表头</strong>
+              <div class="grid-3">
+                <div style="grid-column:span 2">
+                  <label class="field-label">试卷标题</label>
+                  <input id="des-title" class="input" />
+                </div>
+                <div>
+                  <label class="field-label">学科</label>
+                  <input id="des-subj" class="input" />
+                </div>
               </div>
               <div>
-                <label class="field-label">每题选项数</label>
-                <select id="sg-ocount" class="select">
-                  <option value="4" selected>4 项 (A-D)</option>
-                  <option value="5">5 项 (A-E)</option>
-                  <option value="3">3 项 (A-C)</option>
-                </select>
+                <label class="field-label">填涂提示语</label>
+                <input id="des-subtitle" class="input" />
               </div>
-              <div>
-                <label class="field-label">每组题数</label>
-                <select id="sg-percol" class="select">
-                  <option value="5">5 题/组</option>
-                  <option value="10" selected>10 题/组</option>
-                  <option value="15">15 题/组</option>
-                  <option value="20">20 题/组</option>
-                </select>
+              <div class="grid-3">
+                <div>
+                  <label class="field-label">配色</label>
+                  <select id="des-theme" class="select">
+                    <option value="bw">黑白简洁风</option>
+                    <option value="red">红卡抗蓝笔</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label">涂卡形状</label>
+                  <select id="des-shape" class="select">
+                    <option value="circle">圆圈 ○</option>
+                    <option value="rect">方框 [ ]</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label">考号位数 (0=无)</label>
+                  <input id="des-iddigits" type="number" min="0" max="12" class="input" />
+                </div>
+              </div>
+              <div class="row-between">
+                <div style="flex:1">
+                  <label class="field-label">表头字段（逗号分隔）</label>
+                  <input id="des-fields" class="input" />
+                </div>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-top:18px;cursor:pointer">
+                  <input id="des-fid" type="checkbox" checked /> 四角定位黑标
+                </label>
               </div>
             </div>
-            <div style="font-size:12px;color:var(--text-muted);background:var(--surface-muted);padding:10px;border-radius:10px;border:1px solid var(--border)">
-              生成后的答题卡自带 4 个高对比度黑色定位角标，纯前端即可秒级自动纠偏并自动填充所有涂卡区块与姓名区坐标。
+
+            <div class="card card-pad stack" style="background:#ecfdf5;border-color:#a7f3d0">
+              <div class="row-between">
+                <strong style="font-size:12.5px;color:#065f46">2. 选择题分栏区块</strong>
+                <button type="button" class="btn btn-xs btn-primary" id="des-add-grp">+ 新增一栏</button>
+              </div>
+              <div id="des-groups-list" class="stack" style="gap:6px"></div>
             </div>
-            <div class="row">
-              <button class="btn" id="sg-dl-png">⬇ 下载 PNG 图片</button>
-              <button class="btn" id="sg-print">🖨️ 直接打印 / 存 PDF</button>
+
+            <div class="card card-pad stack" style="background:var(--purple-soft);border-color:var(--purple-border)">
+              <div class="row-between">
+                <strong style="font-size:12.5px;color:#5b21b6">3. 第Ⅱ卷非选择题作答区</strong>
+                <button type="button" class="btn btn-xs btn-purple" id="des-add-subj">+ 添加主观题</button>
+              </div>
+              <div id="des-subj-list" class="stack" style="gap:6px"></div>
             </div>
           </div>
-          <div class="col-7" style="background:#e2e8f0;border-radius:12px;padding:12px;text-align:center;max-height:66vh;overflow:auto">
+
+          <div class="col-7" style="background:#e2e8f0;border-radius:12px;padding:12px;text-align:center;max-height:70vh;overflow:auto">
             <img id="sg-preview-img" style="max-width:100%;border-radius:6px;box-shadow:var(--shadow-sm)" />
           </div>
         </div>
-        <div class="modal-foot">
-          <button class="btn" onclick="closeModal()">取消</button>
-          <button class="btn btn-primary" id="sg-apply">${targetExamId ? '应用到当前模板' : '保存为新模板并去设答案'}</button>
+        <div class="modal-foot" style="justify-content:space-between">
+          <div class="row">
+            <button class="btn" id="sg-dl-png">⬇ 下载 PNG 图片</button>
+            <button class="btn" id="sg-print">🖨️ 直接打印 / 存 PDF</button>
+          </div>
+          <div class="row">
+            <button class="btn" onclick="closeModal()">取消</button>
+            <button class="btn btn-primary" id="sg-apply">${targetExamId ? '应用到当前模板' : '保存为新模板并去设答案'}</button>
+          </div>
         </div>
       </div>
     </div>
   `;
 
-  let currentGen = null;
-  const refresh = () => {
-    currentGen = generateStandardAnswerSheet({
-      title: document.getElementById('sg-title').value,
-      subject: document.getElementById('sg-subj').value,
-      questionCount: document.getElementById('sg-qcount').value,
-      optionCount: document.getElementById('sg-ocount').value,
-      perCol: document.getElementById('sg-percol').value,
-      theme: document.getElementById('sg-theme').value,
-    });
+  const syncTopFieldsToUi = () => {
+    document.getElementById('des-title').value = cfg.title || '';
+    document.getElementById('des-subj').value = cfg.subject || '';
+    document.getElementById('des-subtitle').value = cfg.subtitle || '';
+    document.getElementById('des-theme').value = cfg.theme || 'bw';
+    document.getElementById('des-shape').value = cfg.bubble_shape || 'circle';
+    document.getElementById('des-iddigits').value = String(cfg.id_digits ?? 0);
+    document.getElementById('des-fields').value = (cfg.header_fields || ['班级', '姓名']).join('，');
+    document.getElementById('des-fid').checked = cfg.show_fiducials !== false;
+  };
+
+  const refreshPreview = () => {
+    currentGen = renderCustomAnswerSheet(cfg);
     document.getElementById('sg-preview-img').src = currentGen.blankDataUrl;
   };
 
-  ['sg-title', 'sg-subj', 'sg-qcount', 'sg-ocount', 'sg-percol', 'sg-theme'].forEach((id) => {
-    document.getElementById(id).oninput = refresh;
-    document.getElementById(id).onchange = refresh;
+  const renderSubLists = () => {
+    const grpRoot = document.getElementById('des-groups-list');
+    grpRoot.innerHTML = cfg.choice_groups.map((g, idx) => `
+      <div class="row" style="background:#fff;padding:6px 8px;border-radius:8px;border:1px solid #d1fae5;gap:6px">
+        <div style="flex:1"><label class="field-label">起始</label><input type="number" min="1" class="input" style="padding:4px 6px" value="${g.start_q}" data-gidx="${idx}" data-gf="start_q" /></div>
+        <div style="flex:1"><label class="field-label">题数</label><input type="number" min="1" max="60" class="input" style="padding:4px 6px" value="${g.question_count}" data-gidx="${idx}" data-gf="question_count" /></div>
+        <div style="flex:1"><label class="field-label">选项</label><input type="number" min="2" max="8" class="input" style="padding:4px 6px" value="${g.option_count}" data-gidx="${idx}" data-gf="option_count" /></div>
+        <div style="flex:1"><label class="field-label">分值</label><input type="number" step="0.5" min="0" class="input" style="padding:4px 6px" value="${g.score_per_q}" data-gidx="${idx}" data-gf="score_per_q" /></div>
+        <button type="button" class="btn btn-xs btn-danger-ghost" style="margin-top:14px" ${cfg.choice_groups.length <= 1 ? 'disabled' : ''} data-gdel="${idx}">删</button>
+      </div>
+    `).join('');
+
+    grpRoot.querySelectorAll('[data-gidx]').forEach((inp) => {
+      inp.oninput = () => {
+        const i = Number(inp.dataset.gidx);
+        const f = inp.dataset.gf;
+        cfg.choice_groups[i][f] = Math.max(f === 'score_per_q' ? 0 : 1, Number(inp.value) || 0);
+        refreshPreview();
+      };
+    });
+    grpRoot.querySelectorAll('[data-gdel]').forEach((btn) => {
+      btn.onclick = () => {
+        cfg.choice_groups.splice(Number(btn.dataset.gdel), 1);
+        renderSubLists();
+        refreshPreview();
+      };
+    });
+
+    const subjRoot = document.getElementById('des-subj-list');
+    subjRoot.innerHTML = cfg.subjective_items.length === 0
+      ? '<div style="text-align:center;font-size:12px;color:var(--text-subtle);padding:6px">无非选择题区，仅生成客观机读卡</div>'
+      : cfg.subjective_items.map((s, idx) => `
+        <div class="stack" style="background:#fff;padding:8px;border-radius:8px;border:1px solid #e9d5ff;gap:6px">
+          <div class="row" style="gap:6px">
+            <div style="width:54px"><label class="field-label">序号</label><input type="number" min="1" class="input" style="padding:4px 6px" value="${s.question_no}" data-sidx="${idx}" data-sf="question_no" /></div>
+            <div style="flex:1"><label class="field-label">题号显示</label><input class="input" style="padding:4px 6px" value="${esc(s.question_label)}" data-sidx="${idx}" data-sf="question_label" /></div>
+            <div style="width:58px"><label class="field-label">满分</label><input type="number" step="0.5" min="0" class="input" style="padding:4px 6px" value="${s.max_score}" data-sidx="${idx}" data-sf="max_score" /></div>
+            <div style="width:54px"><label class="field-label">横线</label><input type="number" min="0" max="16" class="input" style="padding:4px 6px" value="${s.lines}" data-sidx="${idx}" data-sf="lines" /></div>
+            <div style="width:68px"><label class="field-label">空白框px</label><input type="number" min="0" max="420" step="20" class="input" style="padding:4px 6px" value="${s.box_height}" data-sidx="${idx}" data-sf="box_height" /></div>
+            <button type="button" class="btn btn-xs btn-danger-ghost" style="margin-top:14px" data-sdel="${idx}">删</button>
+          </div>
+          <div><input class="input" style="padding:4px 8px;font-size:12px" value="${esc(s.prompt_hint || '')}" placeholder="提示前缀，如：答： / 作图区" data-sidx="${idx}" data-sf="prompt_hint" /></div>
+        </div>
+      `).join('');
+
+    subjRoot.querySelectorAll('[data-sidx]').forEach((inp) => {
+      inp.oninput = () => {
+        const i = Number(inp.dataset.sidx);
+        const f = inp.dataset.sf;
+        if (f === 'question_label' || f === 'prompt_hint') cfg.subjective_items[i][f] = inp.value;
+        else cfg.subjective_items[i][f] = Math.max(0, Number(inp.value) || 0);
+        refreshPreview();
+      };
+    });
+    subjRoot.querySelectorAll('[data-sdel]').forEach((btn) => {
+      btn.onclick = () => {
+        cfg.subjective_items.splice(Number(btn.dataset.sdel), 1);
+        renderSubLists();
+        refreshPreview();
+      };
+    });
+  };
+
+  syncTopFieldsToUi();
+  renderSubLists();
+  refreshPreview();
+
+  modal.querySelectorAll('[data-des-preset]').forEach((btn) => {
+    btn.onclick = () => {
+      cfg = JSON.parse(JSON.stringify(CUSTOM_DESIGNER_PRESETS[Number(btn.dataset.desPreset)].config));
+      syncTopFieldsToUi();
+      renderSubLists();
+      refreshPreview();
+    };
   });
-  refresh();
+
+  document.getElementById('des-add-grp').onclick = () => {
+    const last = cfg.choice_groups[cfg.choice_groups.length - 1];
+    const nextQ = last ? last.start_q + last.question_count : 1;
+    cfg.choice_groups.push({ start_q: nextQ, question_count: 5, option_count: 4, score_per_q: 2 });
+    renderSubLists();
+    refreshPreview();
+  };
+  document.getElementById('des-add-subj').onclick = () => {
+    const maxC = cfg.choice_groups.reduce((m, g) => Math.max(m, g.start_q + g.question_count - 1), 0);
+    const maxS = cfg.subjective_items.reduce((m, s) => Math.max(m, s.question_no), maxC);
+    const nq = maxS + 1;
+    cfg.subjective_items.push({ question_no: nq, question_label: String(nq), question_type: 'subjective', max_score: 6, lines: 4, box_height: 0, prompt_hint: '答：' });
+    renderSubLists();
+    refreshPreview();
+  };
+
+  ['des-title', 'des-subj', 'des-subtitle', 'des-theme', 'des-shape', 'des-iddigits', 'des-fields', 'des-fid'].forEach((id) => {
+    const el = document.getElementById(id);
+    const handler = () => {
+      cfg.title = document.getElementById('des-title').value;
+      cfg.subject = document.getElementById('des-subj').value;
+      cfg.subtitle = document.getElementById('des-subtitle').value;
+      cfg.theme = document.getElementById('des-theme').value;
+      cfg.bubble_shape = document.getElementById('des-shape').value;
+      cfg.id_digits = Math.max(0, Math.min(12, Number(document.getElementById('des-iddigits').value) || 0));
+      cfg.header_fields = document.getElementById('des-fields').value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+      cfg.show_fiducials = document.getElementById('des-fid').checked;
+      refreshPreview();
+    };
+    el.oninput = handler;
+    el.onchange = handler;
+  });
+
+  document.getElementById('des-clone-inp').onchange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const settings = await DB.getSettings();
+      if (!settings.ai_provider || settings.ai_provider === 'disabled' || !settings.ai_api_key) {
+        throw new Error('照图生成需先在「系统与 AI 设置」配置视觉大模型 API Key');
+      }
+      showToast('正在上传样卷并解析排版结构...', 'info', 4500);
+      const canvases = await fileToCanvases(file, 2000);
+      if (!canvases.length) throw new Error('未能解析出图像');
+      cfg = await aiParseSheetToDesigner(canvases[0], settings);
+      syncTopFieldsToUi();
+      renderSubLists();
+      refreshPreview();
+      showToast('已按样卷结构生成自定义答题卡，可继续调整后保存或打印！', 'success');
+    } catch (err) {
+      showToast('照图生成失败：' + err.message, 'error');
+    } finally {
+      e.target.value = '';
+    }
+  };
 
   document.getElementById('sg-dl-png').onclick = () => {
     currentGen.canvas.toBlob((blob) => {
-      if (blob) triggerDownloadBlob(blob, `${document.getElementById('sg-title').value.trim() || '标准答题卡'}.png`);
+      if (blob) triggerDownloadBlob(blob, `${(cfg.title || '自定义答题卡').trim()}.png`);
     }, 'image/png');
   };
 
@@ -6141,41 +8053,36 @@ function openStandardSheetGeneratorModal(targetExamId = null) {
   };
 
   document.getElementById('sg-apply').onclick = async () => {
-    const title = document.getElementById('sg-title').value.trim() || '标准答题卡';
-    const subject = document.getElementById('sg-subj').value.trim();
+    const title = (cfg.title || '').trim() || '自定义答题卡';
+    const subject = (cfg.subject || '').trim();
+    const payload = {
+      title,
+      subject,
+      exam_mode: 'omr',
+      blank_image_url: currentGen.blankDataUrl,
+      image_width: currentGen.width,
+      image_height: currentGen.height,
+      blocks: currentGen.blocks,
+      id_blocks: currentGen.id_blocks,
+      name_regions: currentGen.name_regions,
+      subjective_regions: currentGen.subjective_regions,
+      ref_corners: currentGen.ref_corners,
+      has_fiducials: currentGen.has_fiducials,
+      answer_key: currentGen.answer_key,
+    };
     if (targetExamId) {
-      const updated = await DB.updateExam(targetExamId, {
-        title,
-        subject,
-        blank_image_url: currentGen.blankDataUrl,
-        image_width: currentGen.width,
-        image_height: currentGen.height,
-        blocks: currentGen.blocks,
-        name_regions: currentGen.name_regions,
-        ref_corners: currentGen.ref_corners,
-        has_fiducials: true,
-        answer_key: currentGen.answer_key,
-      });
+      const updated = await DB.updateExam(targetExamId, payload);
       AppState.tmplDraft = JSON.parse(JSON.stringify(updated));
       closeModal();
-      showToast('已生成并应用标准答题卡！', 'success');
+      showToast('已生成并应用自定义答题卡！', 'success');
       await renderCurrentView();
     } else {
       const created = await DB.createExam({
-        title,
-        subject,
-        blank_image_url: currentGen.blankDataUrl,
-        image_width: currentGen.width,
-        image_height: currentGen.height,
-        blocks: currentGen.blocks,
-        name_regions: currentGen.name_regions,
-        ref_corners: currentGen.ref_corners,
-        has_fiducials: true,
-        answer_key: currentGen.answer_key,
+        ...payload,
         total_score: currentGen.answer_key.reduce((s, a) => s + a.score, 0),
       });
       closeModal();
-      showToast('已创建标准答题卡模板，可继续录入标准答案', 'success');
+      showToast('已创建自定义答题卡模板并自动标定全部区域！', 'success');
       await openExamEditor(created.id);
     }
   };
@@ -6185,8 +8092,8 @@ function openStandardSheetGeneratorModal(targetExamId = null) {
 async function openExamEditor(examId) {
   const ex = await DB.get('exams', examId);
   if (!ex) return showToast('模板不存在', 'error');
-  AppState.tmplDraft = JSON.parse(JSON.stringify(ex));
-  AppState.tmplSelectedId = ex.blocks?.[0]?.id || ex.name_regions?.[0]?.id || null;
+  AppState.tmplDraft = JSON.parse(JSON.stringify({ id_blocks: [], subjective_regions: [], ...ex }));
+  AppState.tmplSelectedId = ex.blocks?.[0]?.id || ex.id_blocks?.[0]?.id || ex.name_regions?.[0]?.id || ex.subjective_regions?.[0]?.id || null;
   AppState.tmplTool = 'bubble';
   AppState.tmplZoom = 1.0;
   await navigate('exam_editor', examId);
@@ -6205,11 +8112,16 @@ async function renderExamEditorPage(root) {
   if (!ex || ex.id !== AppState.activeExamId) {
     ex = await DB.get('exams', AppState.activeExamId);
     if (!ex) return navigate('exams');
-    AppState.tmplDraft = JSON.parse(JSON.stringify(ex));
+    AppState.tmplDraft = JSON.parse(JSON.stringify({ id_blocks: [], subjective_regions: [], ...ex }));
+    ex = AppState.tmplDraft;
   }
 
+  ex.id_blocks = ex.id_blocks || [];
+  ex.subjective_regions = ex.subjective_regions || [];
   const selBlock = (ex.blocks || []).find((b) => b.id === AppState.tmplSelectedId) || null;
+  const selIdBlock = (ex.id_blocks || []).find((b) => b.id === AppState.tmplSelectedId) || null;
   const selName = (ex.name_regions || []).find((r) => r.id === AppState.tmplSelectedId) || null;
+  const selSubj = (ex.subjective_regions || []).find((s) => s.id === AppState.tmplSelectedId) || null;
   const qMeta = getDraftBlockQuestions(ex.blocks);
   const totalScore = (ex.answer_key || []).reduce((s, a) => s + (Number(a.score) || 0), 0);
 
@@ -6220,11 +8132,12 @@ async function renderExamEditorPage(root) {
         <div>
           <button class="btn btn-xs" onclick="navigate('exams')">← 返回模板列表</button>
           <h1 class="page-title" style="margin-top:6px">${isHw ? '作业模板' : '标定模板'}：${esc(ex.title)}</h1>
-          <p class="page-sub">${isHw ? `练习册 / 手写试卷 AI 全题型直批 · ${(ex.answer_key || []).length} 道题 · 满分 ${totalScore} 分` : `当前共 ${(ex.blocks || []).length} 个涂卡区块 · ${qMeta.length} 道题 · 满分 ${totalScore} 分`}</p>
+          <p class="page-sub">${isHw ? `练习册 / 手写试卷 AI 全题型直批 · ${(ex.answer_key || []).length} 道题 · 满分 ${totalScore} 分` : `涂卡 ${(ex.blocks || []).length} 块 / 考号 ${ex.id_blocks.length} 块 / 主观 ${ex.subjective_regions.length} 题 · 共 ${(ex.answer_key || []).length} 题 · 满分 ${totalScore} 分`}</p>
         </div>
-        <div class="row">
+        <div class="row" style="flex-wrap:wrap">
           ${!isHw ? `
-            <button class="btn" id="ed-gen-sheet">🖨️ 生成标准答题卡</button>
+            <button class="btn" id="ed-gen-sheet">🎨 自定义设计器</button>
+            ${ex.blank_image_url ? '<button class="btn btn-blue" id="ed-preview-detect">🔍 试判预览</button><button class="btn btn-purple" id="ed-auto-detect">✨ 自动识别布局并画框</button>' : ''}
             <label class="btn btn-dark" style="margin:0">
               📤 上传空白基准卷 (图片 / PDF)
               <input type="file" id="ed-upload-blank" accept="image/*,.pdf" class="hidden" />
@@ -6310,11 +8223,13 @@ async function renderExamEditorPage(root) {
               </div>`
             : `<div class="card">
                 <div class="card-head" style="flex-wrap:wrap">
-                  <div class="row">
-                    <button class="btn btn-sm ${AppState.tmplTool === 'bubble' ? 'btn-primary' : ''}" onclick="setTmplTool('bubble')">🟩 框选涂卡区块</button>
-                    <button class="btn btn-sm ${AppState.tmplTool === 'name' ? 'btn-amber' : ''}" onclick="setTmplTool('name')">🟨 框选姓名/学号区</button>
-                    <button class="btn btn-sm ${AppState.tmplTool === 'select' ? 'btn-dark' : ''}" onclick="setTmplTool('select')">🖱️ 选择 / 微调</button>
-                    <button class="btn btn-sm ${AppState.tmplTool === 'corner' ? 'btn-purple' : ''}" onclick="setTmplTool('corner')" title="可依次点击卷面4个参考定位角（左上→右上→右下→左下），用于手动4点对齐参考">📍 标定4参考角点 (${(ex.ref_corners || []).length}/4)</button>
+                  <div class="row" style="flex-wrap:wrap">
+                    <button class="btn btn-sm ${AppState.tmplTool === 'bubble' ? 'btn-primary' : ''}" onclick="setTmplTool('bubble')">🟩 涂卡题块</button>
+                    <button class="btn btn-sm ${AppState.tmplTool === 'id_block' ? 'btn-blue' : ''}" onclick="setTmplTool('id_block')">🟦 考号涂卡区</button>
+                    <button class="btn btn-sm ${AppState.tmplTool === 'name' ? 'btn-amber' : ''}" onclick="setTmplTool('name')">🟨 姓名手写区</button>
+                    <button class="btn btn-sm ${AppState.tmplTool === 'subjective' ? 'btn-purple' : ''}" onclick="setTmplTool('subjective')">🟪 非选择题区</button>
+                    <button class="btn btn-sm ${AppState.tmplTool === 'select' ? 'btn-dark' : ''}" onclick="setTmplTool('select')">🖱️ 选择微调</button>
+                    <button class="btn btn-sm ${AppState.tmplTool === 'corner' ? 'btn-purple' : ''}" onclick="setTmplTool('corner')" title="可依次点击卷面4个参考定位角（左上→右上→右下→左下），用于手动4点对齐参考">📍 4参考角 (${(ex.ref_corners || []).length}/4)</button>
                   </div>
                   <div class="row">
                     <button class="btn btn-xs" onclick="setTmplZoom(-0.15)">－</button>
@@ -6370,6 +8285,85 @@ async function renderExamEditorPage(root) {
                 <label class="field-label">单元格内边距 (${Math.round((selBlock.cell_padding ?? 0.14) * 100)}%)</label>
                 <input type="range" min="0.04" max="0.32" step="0.02" value="${selBlock.cell_padding ?? 0.14}" style="width:100%" oninput="updateSelBlock('cell_padding', Number(this.value))" />
               </div>
+              <div>
+                <label class="field-label">快捷微调（1秒对齐气泡中心）</label>
+                <div class="row" style="gap:6px">
+                  <button type="button" class="btn btn-xs" style="flex:1" onclick="nudgeSelectedBox('y', -1)">↑ 半行</button>
+                  <button type="button" class="btn btn-xs" style="flex:1" onclick="nudgeSelectedBox('y', 1)">↓ 半行</button>
+                  <button type="button" class="btn btn-xs" style="flex:1" onclick="nudgeSelectedBox('x', -1)">← 半格</button>
+                  <button type="button" class="btn btn-xs" style="flex:1" onclick="nudgeSelectedBox('x', 1)">→ 半格</button>
+                </div>
+              </div>
+            </div>
+          ` : selIdBlock ? `
+            <div class="card card-pad stack">
+              <div class="row-between">
+                <strong style="color:#0284c7">考号涂卡区属性</strong>
+                <button class="btn btn-xs btn-danger-ghost" onclick="deleteSelectedBox()">删除</button>
+              </div>
+              <div>
+                <label class="field-label">区域名称</label>
+                <input class="input" value="${esc(selIdBlock.label || '考号涂卡区')}" onchange="updateSelIdBlock('label', this.value)" />
+              </div>
+              <div class="grid-2">
+                <div>
+                  <label class="field-label">考号位数</label>
+                  <input type="number" min="1" max="16" class="input" value="${selIdBlock.digits}" onchange="updateSelIdBlock('digits', Math.max(1, Math.min(16, Number(this.value) || 4)))" />
+                </div>
+                <div>
+                  <label class="field-label">排列方向</label>
+                  <select class="select" onchange="updateSelIdBlock('direction', this.value)">
+                    <option value="vertical" ${selIdBlock.direction !== 'horizontal' ? 'selected' : ''}>竖列 (每列一位 0-9)</option>
+                    <option value="horizontal" ${selIdBlock.direction === 'horizontal' ? 'selected' : ''}>横行 (每行一位 0-9)</option>
+                  </select>
+                </div>
+              </div>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+                <input type="checkbox" ${selIdBlock.zero_first !== false ? 'checked' : ''} onchange="updateSelIdBlock('zero_first', this.checked)" />
+                数字从 0 开始（0-9；不勾则为 1-9,0）
+              </label>
+              <div class="row" style="gap:6px">
+                <button type="button" class="btn btn-xs" style="flex:1" onclick="nudgeSelectedBox('y', -1)">↑ 半行</button>
+                <button type="button" class="btn btn-xs" style="flex:1" onclick="nudgeSelectedBox('y', 1)">↓ 半行</button>
+                <button type="button" class="btn btn-xs" style="flex:1" onclick="nudgeSelectedBox('x', -1)">← 半格</button>
+                <button type="button" class="btn btn-xs" style="flex:1" onclick="nudgeSelectedBox('x', 1)">→ 半格</button>
+              </div>
+            </div>
+          ` : selSubj ? `
+            <div class="card card-pad stack">
+              <div class="row-between">
+                <strong style="color:#7c3aed">非选择题区属性</strong>
+                <button class="btn btn-xs btn-danger-ghost" onclick="deleteSelectedBox()">删除</button>
+              </div>
+              <div class="grid-3">
+                <div>
+                  <label class="field-label">序号</label>
+                  <input type="number" min="1" class="input" value="${selSubj.question_no}" onchange="updateSelSubjective('question_no', Math.max(1, Number(this.value) || 1))" />
+                </div>
+                <div>
+                  <label class="field-label">显示题号</label>
+                  <input class="input" value="${esc(selSubj.question_label || String(selSubj.question_no))}" onchange="updateSelSubjective('question_label', this.value)" />
+                </div>
+                <div>
+                  <label class="field-label">满分</label>
+                  <input type="number" step="0.5" min="0" class="input" value="${selSubj.max_score}" onchange="updateSelSubjective('max_score', Math.max(0, Number(this.value) || 0))" />
+                </div>
+              </div>
+              <div>
+                <label class="field-label">题型</label>
+                <select class="select" onchange="updateSelSubjective('question_type', this.value)">
+                  <option value="subjective" ${selSubj.question_type !== 'blank' ? 'selected' : ''}>材料简答 / 读图作答</option>
+                  <option value="blank" ${selSubj.question_type === 'blank' ? 'selected' : ''}>填空题</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label">标准答案 / 参考要点</label>
+                <textarea class="textarea" rows="2" onchange="updateSelSubjective('answer', this.value)" placeholder="留空则由 AI 结合试卷题目酌情给分">${esc(selSubj.answer || '')}</textarea>
+              </div>
+              <div>
+                <label class="field-label">采分点说明（可选）</label>
+                <input class="input" value="${esc(selSubj.rubric || '')}" onchange="updateSelSubjective('rubric', this.value)" placeholder="例：答出核心思想得6分" />
+              </div>
             </div>
           ` : selName ? `
             <div class="card card-pad stack">
@@ -6413,16 +8407,16 @@ async function renderExamEditorPage(root) {
               <input id="ed-def-score" type="number" step="0.5" min="0" class="input" style="width:78px" value="2" />
               <button class="btn btn-xs" onclick="applyUniformScore()">全卷应用</button>
             </div>
-            <div style="max-height:300px;overflow:auto;border:1px solid var(--border);border-radius:10px">
+            <div style="max-height:320px;overflow:auto;border:1px solid var(--border);border-radius:10px">
               <table>
                 <thead><tr><th>题号</th><th>标准答案 (*=送分)</th><th>分值</th></tr></thead>
                 <tbody>
                   ${(ex.answer_key || []).length === 0
-                    ? `<tr><td colspan="3" style="text-align:center;color:var(--text-subtle)">暂无题目，请先框选涂卡区后点击「按区块生成题表」</td></tr>`
+                    ? `<tr><td colspan="3" style="text-align:center;color:var(--text-subtle)">暂无题目，请框选后点击「按区块生成题表」</td></tr>`
                     : ex.answer_key.map((k, idx) => `
-                        <tr>
-                          <td><strong>Q${k.question_no}</strong></td>
-                          <td><input class="input" style="padding:4px 8px;width:90px;text-transform:uppercase;font-family:monospace;font-weight:700" value="${esc(k.answer)}" onchange="updateAnswerKeyItem(${idx}, 'answer', this.value)" /></td>
+                        <tr style="${k.question_type && k.question_type !== 'choice' ? 'background:var(--purple-soft)' : ''}">
+                          <td><strong>Q${esc(k.question_label || String(k.question_no))}</strong>${k.question_type && k.question_type !== 'choice' ? '<div style="font-size:10px;color:#5b21b6">非选择</div>' : ''}</td>
+                          <td><input class="input" style="padding:4px 8px;width:${k.question_type && k.question_type !== 'choice' ? '140px' : '90px'};${k.question_type && k.question_type !== 'choice' ? '' : 'text-transform:uppercase;font-family:monospace;font-weight:700'}" value="${esc(k.answer)}" onchange="updateAnswerKeyItem(${idx}, 'answer', this.value)" /></td>
                           <td><input type="number" step="0.5" min="0" class="input" style="padding:4px 8px;width:72px" value="${k.score}" onchange="updateAnswerKeyItem(${idx}, 'score', Number(this.value))" /></td>
                         </tr>
                       `).join('')
@@ -6439,7 +8433,45 @@ async function renderExamEditorPage(root) {
   document.getElementById('ed-title').oninput = (e) => { AppState.tmplDraft.title = e.target.value; };
   document.getElementById('ed-subj').oninput = (e) => { AppState.tmplDraft.subject = e.target.value; };
   const genBtn = document.getElementById('ed-gen-sheet');
-  if (genBtn) genBtn.onclick = () => openStandardSheetGeneratorModal(ex.id);
+  if (genBtn) genBtn.onclick = () => openCustomSheetDesignerModal(ex.id);
+
+  const prevBtn = document.getElementById('ed-preview-detect');
+  if (prevBtn) prevBtn.onclick = () => openTemplatePreviewGradeModal();
+
+  const autoBtn = document.getElementById('ed-auto-detect');
+  if (autoBtn) {
+    autoBtn.onclick = async () => {
+      try {
+        showToast('正在分析答题卡布局...', 'info', 4000);
+        const blankCanvas = await dataUrlToCanvas(AppState.tmplDraft.blank_image_url);
+        const settings = await DB.getSettings();
+        const aiEnabled = (settings.ai_provider === 'gemini' || settings.ai_provider === 'openai_compatible') && Boolean((settings.ai_api_key || '').trim());
+        let detected;
+        if (aiEnabled) {
+          try {
+            detected = await aiDetectSheetLayout(blankCanvas, settings);
+          } catch (err) {
+            detected = detectLayoutOfflineCanvas(blankCanvas);
+            detected.message = `AI 识别异常（${err.message}），已回退本地轮廓检测`;
+          }
+        } else {
+          detected = detectLayoutOfflineCanvas(blankCanvas);
+        }
+        AppState.tmplDraft.blocks = detected.blocks || [];
+        AppState.tmplDraft.id_blocks = detected.id_blocks || [];
+        AppState.tmplDraft.name_regions = detected.name_regions || [];
+        AppState.tmplDraft.subjective_regions = detected.subjective_regions || [];
+        if (detected.answer_key?.length) AppState.tmplDraft.answer_key = detected.answer_key;
+        if (!AppState.tmplDraft.title && detected.title_guess) AppState.tmplDraft.title = detected.title_guess;
+        if (!AppState.tmplDraft.subject && detected.subject_guess) AppState.tmplDraft.subject = detected.subject_guess;
+        AppState.tmplSelectedId = detected.blocks?.[0]?.id || detected.id_blocks?.[0]?.id || detected.name_regions?.[0]?.id || detected.subjective_regions?.[0]?.id || null;
+        showToast(detected.message || '自动识别完成，请检查微调后保存', 'success', 4500);
+        await renderExamEditorPage(root);
+      } catch (err) {
+        showToast('自动识别失败：' + err.message, 'error');
+      }
+    };
+  }
 
   const extractInp = document.getElementById('ed-extract-key');
   if (extractInp) {
@@ -6492,9 +8524,37 @@ async function renderExamEditorPage(root) {
 
   document.getElementById('ed-save').onclick = async () => {
     const d = AppState.tmplDraft;
-    if (!isHw && (d.answer_key || []).length === 0 && (d.blocks || []).length > 0) {
+    if (!isHw && (d.answer_key || []).length === 0 && ((d.blocks || []).length > 0 || (d.subjective_regions || []).length > 0)) {
       syncAnswerKeyFromBlocks(false);
     }
+    const keyMap = new Map((d.answer_key || []).map((k) => [Number(k.question_no), k]));
+    const finalKey = [...(d.answer_key || [])];
+    const syncedSubj = (d.subjective_regions || []).map((sr) => {
+      const k = keyMap.get(Number(sr.question_no));
+      if (!k) {
+        finalKey.push({
+          question_no: sr.question_no,
+          question_label: sr.question_label || String(sr.question_no),
+          question_type: sr.question_type || 'subjective',
+          answer: sr.answer || '',
+          score: Number(sr.max_score || 0),
+          rubric: sr.rubric || '',
+        });
+        return sr;
+      }
+      return {
+        ...sr,
+        question_label: k.question_label || sr.question_label,
+        question_type: k.question_type === 'blank' ? 'blank' : 'subjective',
+        max_score: Number(k.score ?? sr.max_score),
+        answer: k.answer || sr.answer || '',
+        rubric: k.rubric || sr.rubric || '',
+      };
+    });
+    finalKey.sort((a, b) => a.question_no - b.question_no);
+    d.answer_key = finalKey;
+    d.subjective_regions = syncedSubj;
+
     const saved = await DB.updateExam(d.id, {
       title: d.title,
       subject: d.subject,
@@ -6503,7 +8563,9 @@ async function renderExamEditorPage(root) {
       image_width: d.image_width,
       image_height: d.image_height,
       blocks: d.blocks,
+      id_blocks: d.id_blocks || [],
       name_regions: d.name_regions,
+      subjective_regions: d.subjective_regions || [],
       ref_corners: d.ref_corners,
       has_fiducials: d.has_fiducials,
       answer_key: d.answer_key,
@@ -6565,10 +8627,37 @@ function updateSelNameLabel(val) {
   const r = (AppState.tmplDraft.name_regions || []).find((x) => x.id === AppState.tmplSelectedId);
   if (r) { r.label = val; renderTemplateOverlayOnly(); }
 }
+function updateSelIdBlock(field, val) {
+  const b = (AppState.tmplDraft.id_blocks || []).find((x) => x.id === AppState.tmplSelectedId);
+  if (!b) return;
+  b[field] = val;
+  renderTemplateOverlayOnly();
+  renderExamEditorPage(document.getElementById('view-root'));
+}
+function updateSelSubjective(field, val) {
+  const d = AppState.tmplDraft;
+  const s = (d.subjective_regions || []).find((x) => x.id === AppState.tmplSelectedId);
+  if (!s) return;
+  s[field] = val;
+  const keyItem = (d.answer_key || []).find((k) => Number(k.question_no) === Number(s.question_no));
+  if (keyItem) {
+    if (field === 'max_score') keyItem.score = Number(val) || 0;
+    if (field === 'answer') keyItem.answer = String(val || '');
+    if (field === 'rubric') keyItem.rubric = String(val || '');
+    if (field === 'question_label') keyItem.question_label = String(val || '');
+    if (field === 'question_type') keyItem.question_type = val;
+  }
+  renderTemplateOverlayOnly();
+  if (field === 'max_score' || field === 'question_no' || field === 'question_label' || field === 'answer') {
+    renderExamEditorPage(document.getElementById('view-root'));
+  }
+}
 function deleteSelectedBox() {
   const d = AppState.tmplDraft;
   d.blocks = (d.blocks || []).filter((b) => b.id !== AppState.tmplSelectedId);
+  d.id_blocks = (d.id_blocks || []).filter((b) => b.id !== AppState.tmplSelectedId);
   d.name_regions = (d.name_regions || []).filter((r) => r.id !== AppState.tmplSelectedId);
+  d.subjective_regions = (d.subjective_regions || []).filter((s) => s.id !== AppState.tmplSelectedId);
   AppState.tmplSelectedId = null;
   renderExamEditorPage(document.getElementById('view-root'));
 }
@@ -6597,7 +8686,27 @@ function syncAnswerKeyFromBlocks(reRender = true) {
   const defScore = Math.max(0, Number(document.getElementById('ed-def-score')?.value) || 2);
   const existing = new Map((d.answer_key || []).map((a) => [a.question_no, a]));
   const meta = getDraftBlockQuestions(d.blocks);
-  d.answer_key = meta.map(([qNo]) => existing.get(qNo) || { question_no: qNo, answer: 'A', score: defScore });
+  const choiceList = meta.map(([qNo]) => {
+    const prev = existing.get(qNo);
+    return prev
+      ? { ...prev, question_type: 'choice', question_label: prev.question_label || String(qNo) }
+      : { question_no: qNo, question_label: String(qNo), question_type: 'choice', answer: 'A', score: defScore, rubric: '' };
+  });
+  const choiceSet = new Set(choiceList.map((c) => c.question_no));
+  const subjList = (d.subjective_regions || [])
+    .filter((sr) => !choiceSet.has(sr.question_no))
+    .map((sr) => {
+      const prev = existing.get(sr.question_no);
+      return {
+        question_no: sr.question_no,
+        question_label: sr.question_label || prev?.question_label || String(sr.question_no),
+        question_type: sr.question_type || 'subjective',
+        answer: sr.answer || prev?.answer || '',
+        score: sr.max_score ?? prev?.score ?? 4,
+        rubric: sr.rubric || prev?.rubric || '',
+      };
+    });
+  d.answer_key = [...choiceList, ...subjList].sort((a, b) => a.question_no - b.question_no);
   if (reRender) renderExamEditorPage(document.getElementById('view-root'));
 }
 function applyQuickAnswers() {
@@ -6614,23 +8723,132 @@ function applyQuickAnswers() {
   const defScore = Math.max(0, Number(document.getElementById('ed-def-score')?.value) || 2);
   const meta = getDraftBlockQuestions(d.blocks);
   const qList = meta.length > 0 ? meta.map(([q]) => q) : tokens.map((_, i) => i + 1);
+  const qSet = new Set(qList);
+  const keptSubj = (d.answer_key || []).filter((a) => a.question_type && a.question_type !== 'choice' && !qSet.has(a.question_no));
   const existing = new Map((d.answer_key || []).map((a) => [a.question_no, a]));
-  d.answer_key = qList.map((qNo, idx) => ({
+  const nextChoice = qList.map((qNo, idx) => ({
     question_no: qNo,
+    question_label: existing.get(qNo)?.question_label || String(qNo),
+    question_type: 'choice',
     answer: tokens[idx] || existing.get(qNo)?.answer || 'A',
     score: existing.get(qNo)?.score ?? defScore,
+    rubric: '',
   }));
+  d.answer_key = [...nextChoice, ...keptSubj].sort((a, b) => a.question_no - b.question_no);
   renderExamEditorPage(document.getElementById('view-root'));
 }
 function applyUniformScore() {
   const defScore = Math.max(0, Number(document.getElementById('ed-def-score')?.value) || 2);
-  AppState.tmplDraft.answer_key = (AppState.tmplDraft.answer_key || []).map((k) => ({ ...k, score: defScore }));
+  AppState.tmplDraft.answer_key = (AppState.tmplDraft.answer_key || []).map((k) =>
+    !k.question_type || k.question_type === 'choice' ? { ...k, score: defScore } : k,
+  );
   renderExamEditorPage(document.getElementById('view-root'));
 }
 function updateAnswerKeyItem(idx, field, val) {
-  const item = AppState.tmplDraft.answer_key?.[idx];
+  const d = AppState.tmplDraft;
+  const item = d.answer_key?.[idx];
   if (!item) return;
-  item[field] = field === 'answer' ? String(val || '').toUpperCase().replace(/[^A-H*]/g, '') : val;
+  const isChoice = !item.question_type || item.question_type === 'choice';
+  if (field === 'answer') {
+    item.answer = isChoice ? String(val || '').toUpperCase().replace(/[^A-H*]/g, '') : String(val || '');
+    const sr = (d.subjective_regions || []).find((s) => Number(s.question_no) === Number(item.question_no));
+    if (sr && !isChoice) sr.answer = item.answer;
+  } else {
+    item[field] = val;
+    if (field === 'score') {
+      const sr = (d.subjective_regions || []).find((s) => Number(s.question_no) === Number(item.question_no));
+      if (sr) sr.max_score = Number(val) || 0;
+    }
+  }
+}
+
+function nudgeSelectedBox(axis, sign) {
+  const d = AppState.tmplDraft;
+  if (!d || !AppState.tmplSelectedId) return;
+  const blk = (d.blocks || []).find((b) => b.id === AppState.tmplSelectedId);
+  if (blk) {
+    const rows = blk.direction === 'horizontal' ? blk.question_count : blk.option_count;
+    const cols = blk.direction === 'horizontal' ? blk.option_count : blk.question_count;
+    const step = axis === 'y' ? (blk.h / Math.max(1, rows)) * 0.5 : (blk.w / Math.max(1, cols)) * 0.5;
+    if (axis === 'x') blk.x = Number(Math.max(0, Math.min(1 - blk.w, blk.x + sign * step)).toFixed(4));
+    else blk.y = Number(Math.max(0, Math.min(1 - blk.h, blk.y + sign * step)).toFixed(4));
+    renderTemplateOverlayOnly();
+    return;
+  }
+  const idb = (d.id_blocks || []).find((b) => b.id === AppState.tmplSelectedId);
+  if (idb) {
+    const rows = idb.direction === 'vertical' ? 10 : idb.digits;
+    const cols = idb.direction === 'vertical' ? idb.digits : 10;
+    const step = axis === 'y' ? (idb.h / Math.max(1, rows)) * 0.5 : (idb.w / Math.max(1, cols)) * 0.5;
+    if (axis === 'x') idb.x = Number(Math.max(0, Math.min(1 - idb.w, idb.x + sign * step)).toFixed(4));
+    else idb.y = Number(Math.max(0, Math.min(1 - idb.h, idb.y + sign * step)).toFixed(4));
+    renderTemplateOverlayOnly();
+  }
+}
+
+async function openTemplatePreviewGradeModal() {
+  const d = AppState.tmplDraft;
+  if (!d || !d.blank_image_url) return showToast('请先上传基准卷图片', 'error');
+  try {
+    showToast('正在用去红内掩码算法试判预览...', 'info', 2500);
+    const canvas = await dataUrlToCanvas(d.blank_image_url);
+    const settings = await DB.getSettings();
+    const omrOpts = {
+      fillThreshold: Number(settings.omr_fill_threshold) || 0.22,
+      lowThreshold: Number(settings.omr_low_threshold) || 0.11,
+      marginThreshold: Number(settings.omr_margin_threshold) || 0.09,
+      multiPartialCredit: settings.multi_partial_credit !== false,
+      adaptiveOmr: settings.adaptive_omr !== false,
+      skipQuestionNos: new Set((d.subjective_regions || []).map((r) => r.question_no)),
+      forceSelfMode: true,
+    };
+    const answers = gradeBubbles(canvas, canvas, d.blocks || [], d.answer_key || [], omrOpts);
+    const idRes = (d.id_blocks || []).length ? gradeIdBlocks(canvas, canvas, d.id_blocks || [], omrOpts) : null;
+    const sum = summarizeSubmissionAnswers(answers);
+    const annotated = renderAnnotatedSheetCanvas(
+      canvas, d.blocks || [], answers, '试判预览', sum.score, sum.max_score, sum.correct_count, sum.total_questions,
+      { idBlocks: d.id_blocks || [], idReadResult: idRes },
+    );
+    const prevUrl = canvasToDataUrl(annotated, 0.90);
+
+    const listHtml = answers.map((a) => `
+      <div class="row-between" style="padding:6px 10px;border-bottom:1px solid var(--border);font-size:12px">
+        <strong>第 ${a.question_no} 题</strong>
+        <span style="font-family:monospace;font-weight:700;color:${a.selected ? '#059669' : '#d97706'}">识别: ${esc(a.selected || '未涂')}</span>
+        <span style="color:var(--text-subtle)">标答: ${esc(a.standard_answer || '-')}</span>
+      </div>
+    `).join('');
+
+    const modal = document.getElementById('modal-root');
+    modal.innerHTML = `
+      <div class="modal-backdrop" onclick="if(event.target===this) closeModal()">
+        <div class="modal-panel" style="max-width:1020px;max-height:90vh;display:flex;flex-direction:column">
+          <div class="modal-head">
+            <div>
+              <strong>🔍 当前框选试判预览（去红通道 + 内掩码自校准）</strong>
+              <div style="font-size:12px;color:var(--text-muted)">
+                ${idRes && idRes.student_no ? `考号涂卡识别：${esc(idRes.student_no)} · ` : ''}共读取 ${answers.length} 道客观题，请检查绿/红框是否从第 1 题开始正中选项圆心
+              </div>
+            </div>
+            <button class="btn btn-xs" onclick="closeModal()">✕</button>
+          </div>
+          <div class="modal-body grid-12" style="flex:1;overflow:hidden">
+            <div class="col-8" style="background:#e2e8f0;border-radius:10px;padding:10px;max-height:70vh;overflow:auto;text-align:center">
+              <img src="${prevUrl}" style="max-width:100%;border-radius:6px;box-shadow:var(--shadow-sm)" />
+            </div>
+            <div class="col-4 stack" style="max-height:70vh;overflow:auto">
+              ${idRes && idRes.student_no ? `<div style="padding:8px 10px;border-radius:8px;background:#e0f2fe;border:1px solid #bae6fd;color:#0369a1;font-weight:700;font-size:12.5px">考号识别结果：${esc(idRes.student_no)}</div>` : ''}
+              <div style="border:1px solid var(--border);border-radius:10px;overflow:hidden">
+                ${listHtml || '<div style="padding:16px;text-align:center;color:var(--text-subtle);font-size:12px">暂无客观题识别结果</div>'}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  } catch (err) {
+    showToast('试判预览失败：' + err.message, 'error');
+  }
 }
 
 function renderTemplateOverlayOnly() {
@@ -6654,7 +8872,7 @@ function renderTemplateOverlayOnly() {
         cellsHtml += `
           <div class="subcell-wrap">
             <div class="subcell-inner" style="width:${100 - padPct * 2}%;height:${100 - padPct * 2}%">${qIdx === 0 ? letter : ''}</div>
-            ${oIdx === 0 ? `<span class="subcell-qno">${qNo}</span>` : ''}
+            ${oIdx === 0 ? `<span class="subcell-qno" style="${(qIdx === 0 || qIdx === b.question_count - 1) ? 'background:#059669;color:#fff;font-weight:800' : ''}">${qNo}</span>` : ''}
           </div>
         `;
       }
@@ -6669,6 +8887,29 @@ function renderTemplateOverlayOnly() {
     `;
   }
 
+  for (const ib of d.id_blocks || []) {
+    const isSel = AppState.tmplSelectedId === ib.id;
+    const rows = ib.direction === 'horizontal' ? ib.digits : 10;
+    const cols = ib.direction === 'horizontal' ? 10 : ib.digits;
+    const digitsStr = ib.zero_first === false ? '1234567890' : '0123456789';
+    let idCells = '';
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const ch = ib.direction === 'horizontal' ? digitsStr[c] : digitsStr[r];
+        const showLbl = ib.direction === 'horizontal' ? r === 0 : c === 0;
+        idCells += `<div class="subcell-wrap"><div class="subcell-inner" style="width:74%;height:74%;border-color:rgba(2,132,199,0.55);color:#0369a1">${showLbl ? ch : ''}</div></div>`;
+      }
+    }
+    html += `
+      <div class="tmpl-box id-box ${isSel ? 'selected' : ''}" data-type="id_block" data-id="${ib.id}"
+           style="left:${ib.x * 100}%;top:${ib.y * 100}%;width:${ib.w * 100}%;height:${ib.h * 100}%">
+        <div class="tmpl-tag">${esc(ib.label || '考号区')} (${ib.digits}位)</div>
+        <div class="subcell-grid" style="grid-template-rows:repeat(${rows},minmax(0,1fr));grid-template-columns:repeat(${cols},minmax(0,1fr))">${idCells}</div>
+        <div class="resize-handle" data-resize="1" data-type="id_block" data-id="${ib.id}"></div>
+      </div>
+    `;
+  }
+
   for (const r of d.name_regions || []) {
     const isSel = AppState.tmplSelectedId === r.id;
     html += `
@@ -6676,6 +8917,17 @@ function renderTemplateOverlayOnly() {
            style="left:${r.x * 100}%;top:${r.y * 100}%;width:${r.w * 100}%;height:${r.h * 100}%">
         <div class="tmpl-tag">${esc(r.label)}</div>
         <div class="resize-handle" data-resize="1" data-type="name" data-id="${r.id}"></div>
+      </div>
+    `;
+  }
+
+  for (const s of d.subjective_regions || []) {
+    const isSel = AppState.tmplSelectedId === s.id;
+    html += `
+      <div class="tmpl-box subj-box ${isSel ? 'selected' : ''}" data-type="subjective" data-id="${s.id}"
+           style="left:${s.x * 100}%;top:${s.y * 100}%;width:${s.w * 100}%;height:${s.h * 100}%">
+        <div class="tmpl-tag">Q${esc(s.question_label || String(s.question_no))} (${s.max_score}分)</div>
+        <div class="resize-handle" data-resize="1" data-type="subjective" data-id="${s.id}"></div>
       </div>
     `;
   }
@@ -6713,7 +8965,7 @@ function mountTemplateCanvasInteractions() {
       const el = resizeTarget || boxTarget;
       const type = el.dataset.type;
       const id = el.dataset.id;
-      const arr = type === 'bubble' ? d.blocks : d.name_regions;
+      const arr = type === 'bubble' ? d.blocks : type === 'id_block' ? (d.id_blocks || []) : type === 'subjective' ? (d.subjective_regions || []) : d.name_regions;
       const item = arr.find((x) => x.id === id);
       if (!item) return;
       AppState.tmplSelectedId = id;
@@ -6743,7 +8995,8 @@ function mountTemplateCanvasInteractions() {
     stage.setPointerCapture(e.pointerId);
     drag = { kind: 'create', mode: AppState.tmplTool, startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y };
     previewEl = document.createElement('div');
-    previewEl.className = `tmpl-box ${AppState.tmplTool === 'name' ? 'name-box' : ''}`;
+    const modeCls = AppState.tmplTool === 'name' ? 'name-box' : AppState.tmplTool === 'id_block' ? 'id-box' : AppState.tmplTool === 'subjective' ? 'subj-box' : '';
+    previewEl.className = `tmpl-box ${modeCls}`;
     previewEl.style.pointerEvents = 'none';
     stage.appendChild(previewEl);
   };
@@ -6763,7 +9016,8 @@ function mountTemplateCanvasInteractions() {
     }
     const dx = pt.x - drag.startX;
     const dy = pt.y - drag.startY;
-    const arr = drag.type === 'bubble' ? AppState.tmplDraft.blocks : AppState.tmplDraft.name_regions;
+    const d = AppState.tmplDraft;
+    const arr = drag.type === 'bubble' ? d.blocks : drag.type === 'id_block' ? (d.id_blocks || []) : drag.type === 'subjective' ? (d.subjective_regions || []) : d.name_regions;
     const item = arr.find((x) => x.id === drag.id);
     if (!item) return;
     if (drag.kind === 'move') {
@@ -6786,10 +9040,19 @@ function mountTemplateCanvasInteractions() {
       const h = Math.abs(drag.curY - drag.startY);
       if (w >= 0.015 && h >= 0.012) {
         const d = AppState.tmplDraft;
+        d.id_blocks = d.id_blocks || [];
+        d.subjective_regions = d.subjective_regions || [];
         const id = `${drag.mode}_${Date.now()}_${Math.floor(Math.random() * 999)}`;
         if (drag.mode === 'bubble') {
           const nextStart = d.blocks.length ? Math.max(...d.blocks.map((b) => b.start_q + b.question_count)) : 1;
           d.blocks.push({ id, x, y, w, h, start_q: nextStart, question_count: 4, option_count: 4, direction: 'horizontal', cell_padding: 0.14 });
+        } else if (drag.mode === 'id_block') {
+          d.id_blocks.push({ id, label: d.id_blocks.length === 0 ? '考号涂卡区' : `考号区${d.id_blocks.length + 1}`, x, y, w, h, digits: 4, direction: 'vertical', zero_first: true, cell_padding: 0.14 });
+        } else if (drag.mode === 'subjective') {
+          const maxC = d.blocks.length ? Math.max(...d.blocks.map((b) => b.start_q + b.question_count - 1)) : 0;
+          const maxS = d.subjective_regions.reduce((m, s) => Math.max(m, s.question_no), maxC);
+          const qNo = maxS + 1;
+          d.subjective_regions.push({ id, question_no: qNo, question_label: String(qNo), question_type: 'subjective', x, y, w, h, max_score: 4, answer: '', rubric: '' });
         } else {
           d.name_regions.push({ id, label: d.name_regions.length === 0 ? '姓名/学号区' : `信息区${d.name_regions.length + 1}`, x, y, w, h });
         }

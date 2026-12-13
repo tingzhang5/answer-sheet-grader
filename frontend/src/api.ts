@@ -1,12 +1,17 @@
 import type {
   AnswerKeyItem,
+  BubbleBlock,
   ClassItem,
   ExamItem,
+  IdBubbleBlock,
+  NameRegion,
   SessionAnalytics,
   SessionDetailResponse,
   SessionItem,
   SettingsPayload,
+  SheetDesignerConfig,
   StudentItem,
+  SubjectiveRegion,
   SubmissionItem,
   TestAiResponse,
 } from './types'
@@ -94,6 +99,45 @@ export const api = {
       body: fd,
     })
   },
+  autoDetectLayout: (examId: number, file?: File) => {
+    const fd = new FormData()
+    if (file) fd.append('file', file)
+    return request<{
+      method: string
+      title_guess: string
+      subject_guess: string
+      blocks: BubbleBlock[]
+      id_blocks: IdBubbleBlock[]
+      name_regions: NameRegion[]
+      subjective_regions: SubjectiveRegion[]
+      answer_key: AnswerKeyItem[]
+      message: string
+    }>(`/api/exams/${examId}/auto-detect-layout`, {
+      method: 'POST',
+      body: file ? fd : undefined,
+    })
+  },
+  parseSheetDesign: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<{ config: SheetDesignerConfig; message: string }>('/api/exams/parse-sheet-design', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  previewExamDetect: (
+    examId: number,
+    payload: { blocks?: BubbleBlock[]; id_blocks?: IdBubbleBlock[]; answer_key?: AnswerKeyItem[] },
+  ) =>
+    request<{
+      answers: Array<{ question_no: number; selected: string; standard_answer: string; status: string; is_correct: boolean }>
+      id_read_result: { student_no: string; confidence: number; needs_review: boolean }
+      preview_image_data_url: string
+    }>(`/api/exams/${examId}/preview-detect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   updateExam: (id: number, data: Partial<ExamItem>) =>
     request<ExamItem>(`/api/exams/${id}`, {
       method: 'PUT',

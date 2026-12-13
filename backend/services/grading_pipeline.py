@@ -8,19 +8,34 @@ import numpy as np
 
 from backend.config import DEFAULT_SETTINGS, SUBMISSIONS_UPLOAD_DIR, UPLOADS_DIR
 from backend.database import db_session
-from backend.models import AnswerKeyItem, AnswerResultItem, BubbleBlock, NameCandidate, NameRegion
+from backend.models import (
+    AnswerKeyItem,
+    AnswerResultItem,
+    BubbleBlock,
+    IdBubbleBlock,
+    NameCandidate,
+    NameRegion,
+    SubjectiveRegion,
+)
 from backend.services.ai_verifier import (
     ai_grade_homework_page,
+    ai_grade_subjective_regions,
     ai_recognize_student,
     ai_verify_questions,
     apply_ai_bubble_results,
 )
 from backend.services.image_utils import read_image_bgr, save_image_bgr
-from backend.services.ocr_engine import build_name_match_warnings, extract_text_from_crop, match_student_to_roster
+from backend.services.ocr_engine import (
+    build_name_match_warnings,
+    extract_text_from_crop,
+    match_student_by_omr_id,
+    match_student_to_roster,
+)
 from backend.services.omr_engine import (
     align_to_template,
     crop_name_regions,
     grade_bubbles,
+    grade_id_blocks,
     render_annotated_homework,
     render_annotated_sheet,
 )
@@ -55,11 +70,46 @@ def get_settings_dict(conn: sqlite3.Connection) -> dict[str, str]:
     return settings
 
 
-def _parse_exam_components(exam_row: sqlite3.Row) -> tuple[list[BubbleBlock], list[NameRegion], list[AnswerKeyItem]]:
+def _parse_exam_components(
+    exam_row: sqlite3.Row,
+) -> tuple[list[BubbleBlock], list[IdBubbleBlock], list[NameRegion], list[SubjectiveRegion], list[AnswerKeyItem]]:
+    keys = exam_row.keys()
     blocks = [BubbleBlock(**b) for b in json.loads(exam_row["blocks_json"] or "[]")]
+    id_blocks = [
+        IdBubbleBlock(**b)
+        for b in json.loads((exam_row["id_blocks_json"] if "id_blocks_json" in keys else "[]") or "[]")
+    ]
     name_regions = [NameRegion(**n) for n in json.loads(exam_row["name_regions_json"] or "[]")]
+    subjective_regions = [
+        SubjectiveRegion(**s)
+        for s in json.loads((exam_row["subjective_regions_json"] if "subjective_regions_json" in keys else "[]") or "[]")
+    ]
     answer_key = [AnswerKeyItem(**a) for a in json.loads(exam_row["answer_key_json"] or "[]")]
-    return blocks, name_regions, answer_key
+    return blocks, id_blocks, name_regions, subjective_regions, answer_key
+
+
+def _sync_subjective_regions_with_key(
+    subjective_regions: list[SubjectiveRegion], answer_key: list[AnswerKeyItem]
+) -> list[SubjectiveRegion]:
+    key_map = {k.question_no: k for k in answer_key}
+    synced: list[SubjectiveRegion] = []
+    for reg in subjective_regions:
+        k = key_map.get(reg.question_no)
+        if k:
+            synced.append(
+                reg.model_copy(
+                    update={
+                        "question_label": k.question_label or reg.question_label or str(reg.question_no),
+                        "question_type": "blank" if k.question_type == "blank" else "subjective",
+                        "max_score": float(k.score),
+                        "answer": k.answer if k.answer else reg.answer,
+                        "rubric": k.rubric if k.rubric else reg.rubric,
+                    }
+                )
+            )
+        else:
+            synced.append(reg)
+    return synced
 
 
 def serialize_submission(row: sqlite3.Row, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -151,7 +201,8 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
         assigned_ids = {int(r["student_id"]) for r in assigned_rows}
 
         settings = get_settings_dict(conn)
-        blocks, name_regions, answer_key = _parse_exam_components(exam)
+        blocks, id_blocks, name_regions, subjective_regions, answer_key = _parse_exam_components(exam)
+        subjective_regions = _sync_subjective_regions_with_key(subjective_regions, answer_key)
 
     uid = uuid.uuid4().hex[:12]
     sess_dir = SUBMISSIONS_UPLOAD_DIR / f"session_{session_id}"
@@ -255,11 +306,24 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
         fill_threshold=fill_th,
         low_threshold=low_th,
         margin_threshold=margin_th,
+        skip_question_nos={r.question_no for r in subjective_regions},
     )
 
     warnings: list[str] = []
     if not align_ok:
         warnings.append("卷面定位对齐失败（特征点不足），请检查照片是否完整或清晰，并手动复核。")
+
+    # Read shaded student ID bubble grid (e.g. 4-digit exam number) if configured
+    id_read_result: dict[str, Any] | None = None
+    if id_blocks:
+        id_read_result = grade_id_blocks(
+            template_bgr=template_bgr,
+            aligned_bgr=aligned_bgr,
+            id_blocks=id_blocks,
+            fill_threshold=fill_th,
+            low_threshold=low_th,
+            margin_threshold=margin_th,
+        )
 
     # Name / student_no crop and recognition
     name_crop_bgr = crop_name_regions(aligned_bgr, name_regions)
@@ -275,28 +339,54 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
     ocr_raw_text = ""
     candidates: list[NameCandidate] = []
     name_needs_review = True
+    omr_explicit_no = ""
 
-    if name_crop_bgr is not None:
-        if ai_enabled:
-            try:
-                student_id, match_conf, ocr_raw_text, candidates, name_needs_review = ai_recognize_student(
-                    name_crop_bgr, roster, assigned_ids, settings
-                )
-            except Exception as exc:
-                warnings.append(f"AI 姓名识别回退本地 OCR: {exc}")
-                ocr_raw_text = extract_text_from_crop(name_crop_bgr)
-                student_id, match_conf, candidates, name_needs_review = match_student_to_roster(
-                    ocr_raw_text, roster, assigned_ids
-                )
-        else:
-            ocr_raw_text = extract_text_from_crop(name_crop_bgr)
-            student_id, match_conf, candidates, name_needs_review = match_student_to_roster(
-                ocr_raw_text, roster, assigned_ids
-            )
-    else:
-        warnings.append("模板未框选姓名/学号区，请手动选择学生归属。")
+    if id_read_result and id_read_result.get("student_no"):
+        omr_no = str(id_read_result["student_no"])
+        omr_sid, omr_conf, omr_cands, omr_rev = match_student_by_omr_id(omr_no, roster, assigned_ids)
+        omr_explicit_no = omr_no.replace("?", "")
+        ocr_raw_text = f"涂卡考号:{omr_no}"
+        if omr_sid is not None and not omr_rev and not id_read_result.get("needs_review"):
+            student_id = omr_sid
+            match_conf = omr_conf
+            candidates = omr_cands
+            name_needs_review = False
+        elif omr_cands:
+            candidates = omr_cands
 
-    _, _, omr_name_warnings = build_name_match_warnings(student_id, roster, assigned_ids, ocr_raw_text)
+    if student_id is None:
+        if name_crop_bgr is not None:
+            if ai_enabled:
+                try:
+                    student_id, match_conf, name_raw_text, name_cands, name_needs_review = ai_recognize_student(
+                        name_crop_bgr, roster, assigned_ids, settings
+                    )
+                    ocr_raw_text = f"{ocr_raw_text} {name_raw_text}".strip() if ocr_raw_text else name_raw_text
+                    if name_cands:
+                        candidates = name_cands
+                except Exception as exc:
+                    warnings.append(f"AI 姓名识别回退本地 OCR: {exc}")
+                    name_raw_text = extract_text_from_crop(name_crop_bgr)
+                    ocr_raw_text = f"{ocr_raw_text} {name_raw_text}".strip() if ocr_raw_text else name_raw_text
+                    student_id, match_conf, name_cands, name_needs_review = match_student_to_roster(
+                        ocr_raw_text, roster, assigned_ids, explicit_no=omr_explicit_no
+                    )
+                    if name_cands:
+                        candidates = name_cands
+            else:
+                name_raw_text = extract_text_from_crop(name_crop_bgr)
+                ocr_raw_text = f"{ocr_raw_text} {name_raw_text}".strip() if ocr_raw_text else name_raw_text
+                student_id, match_conf, name_cands, name_needs_review = match_student_to_roster(
+                    ocr_raw_text, roster, assigned_ids, explicit_no=omr_explicit_no
+                )
+                if name_cands:
+                    candidates = name_cands
+        elif not id_blocks:
+            warnings.append("模板未框选姓名/考号区，请手动选择学生归属。")
+
+    _, _, omr_name_warnings = build_name_match_warnings(
+        student_id, roster, assigned_ids, ocr_raw_text, explicit_no=omr_explicit_no
+    )
     for w in omr_name_warnings:
         if w not in warnings:
             warnings.append(w)
@@ -315,6 +405,47 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
                     answers = apply_ai_bubble_results(answers, ai_answers, effective_ai_mode)
             except Exception as exc:
                 warnings.append(f"AI 涂卡校验失败（已保留本地算法结果）: {exc}")
+
+    # Hybrid Subjective Regions Grading
+    if subjective_regions:
+        subj_answers: list[AnswerResultItem] = []
+        if ai_enabled:
+            try:
+                subj_answers = ai_grade_subjective_regions(
+                    aligned_bgr,
+                    subjective_regions,
+                    settings,
+                    subject=str(exam["subject"] or ""),
+                )
+            except Exception as exc:
+                warnings.append(f"非选择题 AI 批阅失败，已转人工复核: {exc}")
+
+        returned_q_nos = {a.question_no for a in subj_answers}
+        for reg in subjective_regions:
+            if reg.question_no not in returned_q_nos:
+                subj_answers.append(
+                    AnswerResultItem(
+                        question_no=reg.question_no,
+                        question_label=reg.question_label or str(reg.question_no),
+                        question_type=reg.question_type,
+                        standard_answer=reg.answer,
+                        max_score=float(reg.max_score),
+                        selected="",
+                        is_correct=False,
+                        earned_score=0.0,
+                        confidence=0.0,
+                        status="blank",
+                        needs_review=True,
+                        verified_by="manual" if not ai_enabled else "ai_subjective",
+                        ai_comment="离线模式未启用视觉 AI，请人工打分" if not ai_enabled else "请人工复核该题得分",
+                        bbox=[round(reg.x, 4), round(reg.y, 4), round(reg.w, 4), round(reg.h, 4)],
+                    )
+                )
+
+        merged_map = {a.question_no: a for a in answers}
+        for sa in subj_answers:
+            merged_map[sa.question_no] = sa
+        answers = [merged_map[q] for q in sorted(merged_map.keys())]
 
     score, max_score, correct_count, total_questions, bubble_review_count = _summarize_answers(answers)
     needs_review_total = bubble_review_count + (1 if name_needs_review else 0) + (0 if align_ok else 1)
@@ -335,6 +466,9 @@ def process_submission_image(session_id: int, image_bgr: np.ndarray) -> dict[str
         max_score=max_score,
         correct_count=correct_count,
         total_questions=total_questions,
+        id_blocks=id_blocks,
+        id_read_result=id_read_result,
+        subjective_regions=subjective_regions,
     )
     save_image_bgr(annotated_abs, annotated_bgr, quality=92)
 
@@ -396,7 +530,7 @@ def recompute_and_save_submission(
         sess = conn.execute("SELECT * FROM grading_sessions WHERE id = ?", (sub["session_id"],)).fetchone()
         exam = conn.execute("SELECT * FROM exams WHERE id = ?", (sess["exam_id"],)).fetchone()
         exam_mode = str(exam["exam_mode"] or "omr")
-        blocks, _, _ = _parse_exam_components(exam)
+        blocks, id_blocks, _, subjective_regions, _ = _parse_exam_components(exam)
 
         student_id = new_student_id if set_student else sub["student_id"]
         name_needs_review = bool(sub["name_needs_review"])
@@ -522,6 +656,8 @@ def recompute_and_save_submission(
                 max_score=max_score,
                 correct_count=correct_count,
                 total_questions=total_questions,
+                id_blocks=id_blocks,
+                subjective_regions=subjective_regions,
             )
         save_image_bgr(resolve_upload_path(sub["annotated_image_path"]), annotated_bgr, quality=92)
 
@@ -582,7 +718,8 @@ def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_chec
         raise ValueError("请先在「系统设置」中配置并启用视觉大模型 API Key")
 
     exam_mode = str(exam["exam_mode"] or "omr")
-    blocks, _, answer_key = _parse_exam_components(exam)
+    blocks, id_blocks, _, subjective_regions, answer_key = _parse_exam_components(exam)
+    subjective_regions = _sync_subjective_regions_with_key(subjective_regions, answer_key)
     aligned_bgr = read_image_bgr(resolve_upload_path(sub["aligned_image_path"]))
     answers = [AnswerResultItem(**a) for a in json.loads(sub["answers_json"] or "[]")]
 
@@ -614,14 +751,38 @@ def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_chec
                 name_crop, roster, assigned_ids, settings
             )
 
+        choice_qs = {a.question_no for a in answers if a.question_type == "choice"}
         if mode == "full_cross_check":
-            target_qs = {a.question_no for a in answers}
+            target_qs = set(choice_qs)
         else:
-            target_qs = {a.question_no for a in answers if a.needs_review}
+            target_qs = {a.question_no for a in answers if a.question_type == "choice" and a.needs_review}
 
         if target_qs and blocks:
             ai_answers = ai_verify_questions(aligned_bgr, blocks, target_qs, settings)
             answers = apply_ai_bubble_results(answers, ai_answers, mode)
+
+        if subjective_regions:
+            subj_targets = (
+                subjective_regions
+                if mode == "full_cross_check"
+                else [
+                    reg
+                    for reg in subjective_regions
+                    if any(a.question_no == reg.question_no and a.needs_review for a in answers)
+                ]
+            )
+            if subj_targets:
+                subj_res = ai_grade_subjective_regions(
+                    aligned_bgr,
+                    subj_targets,
+                    settings,
+                    subject=str(exam["subject"] or ""),
+                )
+                if subj_res:
+                    ans_by_q = {a.question_no: a for a in answers}
+                    for sa in subj_res:
+                        ans_by_q[sa.question_no] = sa
+                    answers = [ans_by_q[q] for q in sorted(ans_by_q.keys())]
 
     score, max_score, correct_count, total_questions, bubble_review_count = _summarize_answers(answers)
     align_failed = str(sub["alignment_status"]).startswith("failed")
@@ -658,6 +819,8 @@ def reverify_submission_with_ai(submission_id: int, mode: str = "full_cross_chec
             max_score=max_score,
             correct_count=correct_count,
             total_questions=total_questions,
+            id_blocks=id_blocks,
+            subjective_regions=subjective_regions,
         )
     save_image_bgr(resolve_upload_path(sub["annotated_image_path"]), annotated_bgr, quality=92)
 

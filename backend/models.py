@@ -59,6 +59,33 @@ class NameRegion(BaseModel):
     h: float = Field(..., gt=0.0, le=1.0)
 
 
+class IdBubbleBlock(BaseModel):
+    id: str
+    label: str = "考号/学号涂卡区"
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    w: float = Field(..., gt=0.0, le=1.0)
+    h: float = Field(..., gt=0.0, le=1.0)
+    digits: int = Field(default=4, ge=1, le=16)
+    direction: Literal["vertical", "horizontal"] = "vertical"
+    zero_first: bool = True
+    cell_padding: float = Field(default=0.14, ge=0.0, le=0.4)
+
+
+class SubjectiveRegion(BaseModel):
+    id: str
+    question_no: int = Field(..., ge=1)
+    question_label: str = Field(default="", max_length=50)
+    question_type: Literal["blank", "subjective"] = "subjective"
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    w: float = Field(..., gt=0.0, le=1.0)
+    h: float = Field(..., gt=0.0, le=1.0)
+    max_score: float = Field(default=4.0, ge=0.0)
+    answer: str = Field(default="", max_length=2000)
+    rubric: str = Field(default="", max_length=1000)
+
+
 class AnswerKeyItem(BaseModel):
     question_no: int = Field(..., ge=1)
     question_label: str = Field(default="", max_length=50)
@@ -79,7 +106,9 @@ class ExamUpdate(BaseModel):
     subject: str | None = None
     exam_mode: Literal["omr", "homework_ai"] | None = None
     blocks: list[BubbleBlock] | None = None
+    id_blocks: list[IdBubbleBlock] | None = None
     name_regions: list[NameRegion] | None = None
+    subjective_regions: list[SubjectiveRegion] | None = None
     answer_key: list[AnswerKeyItem] | None = None
 
 
@@ -92,7 +121,9 @@ class ExamOut(BaseModel):
     image_width: int
     image_height: int
     blocks: list[BubbleBlock]
+    id_blocks: list[IdBubbleBlock] = Field(default_factory=list)
     name_regions: list[NameRegion]
+    subjective_regions: list[SubjectiveRegion] = Field(default_factory=list)
     answer_key: list[AnswerKeyItem]
     total_score: float
     created_at: str

@@ -338,3 +338,91 @@ def match_student_to_roster(
         or ambiguous_dup_name
     )
     return best_id, best_conf, top_candidates, needs_review
+
+
+def match_student_by_omr_id(
+    omr_student_no: str,
+    roster: list[dict[str, Any]],
+    assigned_student_ids: set[int] | None = None,
+) -> tuple[int | None, float, list[NameCandidate], bool]:
+    """Match an OMR-read student/exam number directly against roster student_no."""
+    if not roster:
+        return None, 0.0, [], True
+    assigned = assigned_student_ids or set()
+    raw = str(omr_student_no or "").strip()
+    clean = raw.replace("?", "").strip()
+    if not clean:
+        return None, 0.0, [], True
+
+    has_uncertain = "?" in raw
+    exact_hits: list[dict[str, Any]] = []
+    suffix_hits: list[dict[str, Any]] = []
+    partial_scores: list[tuple[float, dict[str, Any]]] = []
+
+    for stu in roster:
+        s_no = str(stu.get("student_no", "")).strip()
+        if not s_no:
+            continue
+        if not has_uncertain:
+            if s_no == clean or (s_no.isdigit() and clean.isdigit() and int(s_no) == int(clean)):
+                exact_hits.append(stu)
+                continue
+            if len(clean) >= 3 and (s_no.endswith(clean) or clean.endswith(s_no)):
+                suffix_hits.append(stu)
+                continue
+        ratio = SequenceMatcher(None, clean, s_no).ratio()
+        if ratio >= 0.45:
+            partial_scores.append((round(ratio * 0.85, 3), stu))
+
+    if len(exact_hits) == 1:
+        stu = exact_hits[0]
+        sid = int(stu["id"])
+        conf = 0.92 if sid in assigned else 0.99
+        cands = [
+            NameCandidate(
+                student_id=sid,
+                student_no=str(stu.get("student_no", "")),
+                name=str(stu.get("name", "")),
+                confidence=conf,
+            )
+        ]
+        return sid, conf, cands, (sid in assigned)
+
+    if len(suffix_hits) == 1 and not exact_hits:
+        stu = suffix_hits[0]
+        sid = int(stu["id"])
+        conf = 0.88 if sid in assigned else 0.95
+        cands = [
+            NameCandidate(
+                student_id=sid,
+                student_no=str(stu.get("student_no", "")),
+                name=str(stu.get("name", "")),
+                confidence=conf,
+            )
+        ]
+        return sid, conf, cands, (sid in assigned)
+
+    if exact_hits or suffix_hits:
+        pool = exact_hits or suffix_hits
+        cands = [
+            NameCandidate(
+                student_id=int(s["id"]),
+                student_no=str(s.get("student_no", "")),
+                name=str(s.get("name", "")),
+                confidence=0.72,
+            )
+            for s in pool[:5]
+        ]
+        return int(pool[0]["id"]), 0.72, cands, True
+
+    partial_scores.sort(key=lambda item: item[0], reverse=True)
+    top3 = [
+        NameCandidate(
+            student_id=int(stu["id"]),
+            student_no=str(stu.get("student_no", "")),
+            name=str(stu.get("name", "")),
+            confidence=conf,
+        )
+        for conf, stu in partial_scores[:3]
+    ]
+    return None, (partial_scores[0][0] if partial_scores else 0.0), top3, True

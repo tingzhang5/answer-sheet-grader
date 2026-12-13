@@ -309,8 +309,8 @@ def get_question_crop(submission_id: int, question_no: int) -> Response:
         answers_raw = json.loads(sub["answers_json"] or "[]")
 
     aligned_bgr = read_image_bgr(resolve_upload_path(sub["aligned_image_path"]))
-    if exam_mode == "homework_ai":
-        target = next((a for a in answers_raw if int(a.get("question_no", 0)) == question_no), None)
+    target = next((a for a in answers_raw if int(a.get("question_no", 0)) == question_no), None)
+    if exam_mode == "homework_ai" or (target and target.get("question_type", "choice") != "choice"):
         bbox = target.get("bbox") if target else []
         crop = crop_homework_bbox(aligned_bgr, bbox) if bbox else None
         if crop is None:
@@ -318,6 +318,10 @@ def get_question_crop(submission_id: int, question_no: int) -> Response:
         return Response(content=encode_image_jpeg_bytes(crop, quality=92), media_type="image/jpeg")
 
     crop = crop_question_row(aligned_bgr, blocks, question_no)
+    if crop is None:
+        bbox = target.get("bbox") if target else []
+        if bbox:
+            crop = crop_homework_bbox(aligned_bgr, bbox)
     if crop is None:
         raise HTTPException(status_code=404, detail="未找到该题目的定位框")
     return Response(content=encode_image_jpeg_bytes(crop, quality=92), media_type="image/jpeg")

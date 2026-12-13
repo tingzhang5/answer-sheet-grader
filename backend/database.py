@@ -60,7 +60,9 @@ def init_db() -> None:
                 image_width INTEGER NOT NULL DEFAULT 0,
                 image_height INTEGER NOT NULL DEFAULT 0,
                 blocks_json TEXT NOT NULL DEFAULT '[]',
+                id_blocks_json TEXT NOT NULL DEFAULT '[]',
                 name_regions_json TEXT NOT NULL DEFAULT '[]',
+                subjective_regions_json TEXT NOT NULL DEFAULT '[]',
                 answer_key_json TEXT NOT NULL DEFAULT '[]',
                 total_score REAL NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -114,10 +116,14 @@ def init_db() -> None:
             """
         )
 
-        # Safe migration for existing databases lacking exams.exam_mode
+        # Safe migration for existing databases lacking newer exam columns
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(exams)").fetchall()}
         if "exam_mode" not in cols:
             conn.execute("ALTER TABLE exams ADD COLUMN exam_mode TEXT NOT NULL DEFAULT 'omr'")
+        if "id_blocks_json" not in cols:
+            conn.execute("ALTER TABLE exams ADD COLUMN id_blocks_json TEXT NOT NULL DEFAULT '[]'")
+        if "subjective_regions_json" not in cols:
+            conn.execute("ALTER TABLE exams ADD COLUMN subjective_regions_json TEXT NOT NULL DEFAULT '[]'")
 
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
